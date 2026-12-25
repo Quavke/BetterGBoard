@@ -1,0 +1,7 @@
+{
+  "created_at": "1970-01-01T00:00:00",
+  "description": "### BetterGBoard — Yandex T9 Prediction\n\nInitial repository placeholder. Run the `Sync & Release` GitHub Actions workflow (with `MORPHE_PACKAGES_TOKEN` configured) to build and publish the first Morphe `.mpp` bundle synced with `jasonwu1994/Gboard-patches`.",
+  "download_url": "https://github.com/OWNER/BetterGBoard/releases/download/v0.0.0/patches-0.0.0.mpp",
+  "signature_download_url": "",
+  "version": "0.0.0"
+}

@@ -1,0 +1,20 @@
+# Local agent / IDE / Gradle / Python caches
+.gortex/
+build/
+.gradle/
+.idea/
+*.iml
+local.properties
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+release-notes.md
+
+# Never commit compiled patch bundles or proprietary binaries
+*.mpp
+*.rve
+*.apk
+*.so
+*.gguf
+*.zip

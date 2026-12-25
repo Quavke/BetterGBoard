@@ -1,0 +1,1042 @@
+{
+  "schema_version": 1,
+  "apk_source": {
+    "tag": "v9",
+    "url": "https://github.com/huecoder/YuriKeyboard/releases/download/v9/Yuri_Keyboard_122.6_v9.apk",
+    "size": 41990200,
+    "sha256": "de343c18c819e173c31411d545fd60d2df5c2a21048c9518f1ed0c8d8ccdc800"
+  },
+  "native_libs": {
+    "t9": [
+      {
+        "apk_entry": "lib/arm64-v8a/libjni_ykeyboard3.so",
+        "filename": "libjni_ykeyboard3.so",
+        "size": 9578440,
+        "sha256": "416bbf69a38b419c2287bd5d5bbbf0af6951695199e8c1709277efcda7b3228c"
+      }
+    ],
+    "neurocorrect": [
+      {
+        "apk_entry": "lib/arm64-v8a/libggml-base.so",
+        "filename": "libggml-base.so",
+        "size": 568200,
+        "sha256": "1cec98aee80ca58792fbfb59d08a6e12c8ed3c0403a0c161814b0351712a8333"
+      },
+      {
+        "apk_entry": "lib/arm64-v8a/libggml-cpu.so",
+        "filename": "libggml-cpu.so",
+        "size": 497088,
+        "sha256": "a22c07825ef2f56551376ec40d75a0ea75bce82b78a0e0cc8f6c3b9ef3a7664d"
+      },
+      {
+        "apk_entry": "lib/arm64-v8a/libggml.so",
+        "filename": "libggml.so",
+        "size": 227048,
+        "sha256": "7de7e35c5c88181862799d44a7eac0988b1acb74aabe9770b96d2d707ee67765"
+      },
+      {
+        "apk_entry": "lib/arm64-v8a/libllama.so",
+        "filename": "libllama.so",
+        "size": 1688560,
+        "sha256": "e6bcd5d295c9004fea50deab607f423b233a7272b072e4c09ab26c7948916e04"
+      },
+      {
+        "apk_entry": "lib/arm64-v8a/libnative-lib.so",
+        "filename": "libnative-lib.so",
+        "size": 303848,
+        "sha256": "691d7a5ef8c5622d704e10e6a7ea9d250e621dbb90a9dc7a586fdac7b81c2d29"
+      }
+    ]
+  },
+  "shared": {
+    "multi_autocc": {
+      "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/multi_autocc",
+      "md5": "77810795fd6545a67a5fe7b10bb41db1",
+      "download_size": 174582,
+      "unpacked_size": 174582,
+      "executable_file": "multi_autocc_shared",
+      "is_zip": false
+    },
+    "whitelist": {
+      "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/whitelist",
+      "md5": "cd184004b9e4d619a44b5766e137d4a6",
+      "download_size": 624553,
+      "unpacked_size": 624553,
+      "executable_file": "whitelist_shared",
+      "is_zip": false
+    },
+    "neurocorrect": {
+      "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/90M_rc_v3_punct-Space-92M-90M_rc_v3_punct-space-Q8_0.gguf",
+      "md5": "e8eb3b92cfffbf8ba900b0f0124dffad",
+      "download_size": 98209760,
+      "unpacked_size": 98209760,
+      "executable_file": "90M_rc_v3_punct-Space-92M-90M_rc_v3_punct-space-Q8_0.gguf",
+      "is_zip": false
+    }
+  },
+  "languages": {
+    "ru": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ru.zip",
+        "md5": "d635a8d5724e66191cec6ad95a7916f1",
+        "download_size": 84725153,
+        "unpacked_size": 127930320,
+        "executable_file": "main_ru",
+        "is_zip": true
+      },
+      "blacklist": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/blacklist_ru_v74.0",
+        "md5": "9dc107d3367da3317d7b8a722f351b85",
+        "download_size": 6811,
+        "unpacked_size": 6811,
+        "executable_file": "blacklist_ru",
+        "is_zip": false
+      }
+    },
+    "en": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/en.zip",
+        "md5": "e1c28856de2afe7220ee13f2fcce1a66",
+        "download_size": 18532254,
+        "unpacked_size": 33931297,
+        "executable_file": "main_en",
+        "is_zip": true
+      },
+      "blacklist": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/blacklist_en_v6.0",
+        "md5": "3dbc3480e4dcd21767de72fd575748c4",
+        "download_size": 886,
+        "unpacked_size": 886,
+        "executable_file": "blacklist_en",
+        "is_zip": false
+      }
+    },
+    "unklat": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/unklat.zip",
+        "md5": "b5f8a0b587c4ae84efb1032be9f9c6fd",
+        "download_size": 3487294,
+        "unpacked_size": 6781520,
+        "executable_file": "main_unklat",
+        "is_zip": true
+      },
+      "blacklist": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/blacklist_unklat_v1.0",
+        "md5": "e5fcaa76101307e9ff61168ad11b1099",
+        "download_size": 145,
+        "unpacked_size": 145,
+        "executable_file": "blacklist_unklat",
+        "is_zip": false
+      }
+    },
+    "be": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/be.zip",
+        "md5": "6583cc838779aad4d686d3d677f4fe60",
+        "download_size": 6836264,
+        "unpacked_size": 9759947,
+        "executable_file": "main_be",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "de": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/de.zip",
+        "md5": "a4a704f4ac36c5d4e76afe96b8ad2f5e",
+        "download_size": 2910213,
+        "unpacked_size": 3802304,
+        "executable_file": "main_de",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "de-CH": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/de-CH.zip",
+        "md5": "e537b2336be7f535ae36d15f76b6ff1d",
+        "download_size": 2910167,
+        "unpacked_size": 3802304,
+        "executable_file": "main_de-CH",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "el": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/el.zip",
+        "md5": "95f40f360fad8cc1f5f401adc1787e7f",
+        "download_size": 6831362,
+        "unpacked_size": 8380969,
+        "executable_file": "main_el",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "es": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/es.zip",
+        "md5": "961b3a74bb42a1429bb5a4437a5ad0d3",
+        "download_size": 17601570,
+        "unpacked_size": 27224137,
+        "executable_file": "main_es",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "fr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/fr.zip",
+        "md5": "2caf3dfdb224d7445a2414c18a62765f",
+        "download_size": 18157813,
+        "unpacked_size": 28153869,
+        "executable_file": "main_fr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "hy": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/hy.zip",
+        "md5": "b7924101b00d4be0eee8e80514060a7a",
+        "download_size": 6469782,
+        "unpacked_size": 8118928,
+        "executable_file": "main_hy",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "it": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/it.zip",
+        "md5": "55e07fac01e01e51b563604bca97ae5e",
+        "download_size": 6492382,
+        "unpacked_size": 7969114,
+        "executable_file": "main_it",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ka": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ka.zip",
+        "md5": "03de7c1f7d88510c86d6ba55720a1027",
+        "download_size": 5242229,
+        "unpacked_size": 6422306,
+        "executable_file": "main_ka",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "kk": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/kk.zip",
+        "md5": "8b25a340ee71cba23683c5482751bf01",
+        "download_size": 19121585,
+        "unpacked_size": 34673239,
+        "executable_file": "main_kk",
+        "is_zip": true
+      },
+      "blacklist": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/blacklist_kk_v1.0",
+        "md5": "0d8f1f42e09e2694cb8a97471a4f4d7d",
+        "download_size": 20,
+        "unpacked_size": 20,
+        "executable_file": "blacklist_kk",
+        "is_zip": false
+      }
+    },
+    "kazlat": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/kazlat.zip",
+        "md5": "200fbb123e56720377841d5f3df24047",
+        "download_size": 11095703,
+        "unpacked_size": 27367919,
+        "executable_file": "main_kazlat",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "pl": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/pl.zip",
+        "md5": "bf3fb129ec8083c8eac515361d46dfca",
+        "download_size": 7638565,
+        "unpacked_size": 10832458,
+        "executable_file": "main_pl",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tr.zip",
+        "md5": "da57d59a3267fbccae650cb9908b52d3",
+        "download_size": 21558063,
+        "unpacked_size": 33894629,
+        "executable_file": "main_tr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tt": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tt.zip",
+        "md5": "a495e402fa7e695d6d3f714054c054cc",
+        "download_size": 6187316,
+        "unpacked_size": 16585971,
+        "executable_file": "main_tt",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "pt": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/pt.zip",
+        "md5": "3bae5ce4b530791a285dfd26f75b7bf7",
+        "download_size": 4230816,
+        "unpacked_size": 5418514,
+        "executable_file": "main_pt",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "pt-BR": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/pt-BR.zip",
+        "md5": "bf0d03685684c60ff37bf294f1891cf2",
+        "download_size": 20239029,
+        "unpacked_size": 29322493,
+        "executable_file": "main_pt-BR",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "uk": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/uk.zip",
+        "md5": "c4861f97ba18f1c18a954200b191d3f3",
+        "download_size": 8032054,
+        "unpacked_size": 16069509,
+        "executable_file": "main_uk",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "uz": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/uz.zip",
+        "md5": "85be7982c4cc6ba6892195314b1214e7",
+        "download_size": 22119088,
+        "unpacked_size": 32144581,
+        "executable_file": "main_uz",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "uzbcyr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/uzbcyr.zip",
+        "md5": "1e01a56a562a75bdadf6b2a9b203016b",
+        "download_size": 4723082,
+        "unpacked_size": 9435627,
+        "executable_file": "main_uzbcyr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "az": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/az.zip",
+        "md5": "85f4d474f8c2842cebe59f349e489449",
+        "download_size": 17744210,
+        "unpacked_size": 28202526,
+        "executable_file": "main_az",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "he": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/he.zip",
+        "md5": "81dc3385bce6f009a94a1082ea1ac5a5",
+        "download_size": 6945974,
+        "unpacked_size": 13091130,
+        "executable_file": "main_he",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "fi": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/fi.zip",
+        "md5": "8817b160ae3e51d586c23384f6407454",
+        "download_size": 9061319,
+        "unpacked_size": 17608152,
+        "executable_file": "main_fi",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ar": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ar.zip",
+        "md5": "b67369fa8a32531c4f9c1782929a6c21",
+        "download_size": 16325822,
+        "unpacked_size": 25496735,
+        "executable_file": "main_ar",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tg": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tg.zip",
+        "md5": "352996967b951a0479c3f4113fa43b57",
+        "download_size": 13409348,
+        "unpacked_size": 22610131,
+        "executable_file": "main_tg",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sv": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sv.zip",
+        "md5": "f512778a340bf24bb92ef6a06762913a",
+        "download_size": 8630958,
+        "unpacked_size": 15977966,
+        "executable_file": "main_sv",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ro": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ro.zip",
+        "md5": "15b96442443bfa25df56a6a574fc9dd1",
+        "download_size": 8784562,
+        "unpacked_size": 16488175,
+        "executable_file": "main_ro",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "bg": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/bg.zip",
+        "md5": "fbbefa19e830c11ed3daa2658f411df9",
+        "download_size": 5468203,
+        "unpacked_size": 7463310,
+        "executable_file": "main_bg",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "et": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/et.zip",
+        "md5": "1e8f337ae6f9a5962b4b4a7b5a48274f",
+        "download_size": 5339379,
+        "unpacked_size": 6619842,
+        "executable_file": "main_et",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "da": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/da.zip",
+        "md5": "8e24e027fb43353fa4e51077ce4f1801",
+        "download_size": 5073752,
+        "unpacked_size": 6681829,
+        "executable_file": "main_da",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "cy": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/cy.zip",
+        "md5": "380dc71374006de081ab33c0b3f8dc34",
+        "download_size": 4345357,
+        "unpacked_size": 5922991,
+        "executable_file": "main_cy",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "no": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/no.zip",
+        "md5": "db3b2f5d529a111d425773beefc12060",
+        "download_size": 4906373,
+        "unpacked_size": 6163692,
+        "executable_file": "main_no",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "cs": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/cs.zip",
+        "md5": "c9358891848b0a3cd836f0330c3ecfb5",
+        "download_size": 5742573,
+        "unpacked_size": 8313715,
+        "executable_file": "main_cs",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ca": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ca.zip",
+        "md5": "1b81b136c8102e15ed38b91487945d31",
+        "download_size": 4657491,
+        "unpacked_size": 5916181,
+        "executable_file": "main_ca",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "bs": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/bs.zip",
+        "md5": "9af3ed1ae8d44a2fe38948eb1bd06c0f",
+        "download_size": 2403720,
+        "unpacked_size": 3305140,
+        "executable_file": "main_bs",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "eu": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/eu.zip",
+        "md5": "f33b79716236c3e483d1cbe4434c0255",
+        "download_size": 4360106,
+        "unpacked_size": 5994065,
+        "executable_file": "main_eu",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sr.zip",
+        "md5": "00731cd8f0a146a24ec35b427845affb",
+        "download_size": 5300601,
+        "unpacked_size": 7259713,
+        "executable_file": "main_sr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sr-Latn": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sr-Latn.zip",
+        "md5": "e668cff1987f267428df8eff493129d3",
+        "download_size": 5235148,
+        "unpacked_size": 6738525,
+        "executable_file": "main_sr-Latn",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "af": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/af.zip",
+        "md5": "e0fce0e5bcbcffff4d28014c2bf60fc0",
+        "download_size": 4224496,
+        "unpacked_size": 5491410,
+        "executable_file": "main_af",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sw": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sw.zip",
+        "md5": "b1cdb19b2785a3a184089e6a84de8adc",
+        "download_size": 4688595,
+        "unpacked_size": 5982208,
+        "executable_file": "main_sw",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "fa": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/fa.zip",
+        "md5": "2e9100c11b734682ae9d972d893ac88d",
+        "download_size": 4693299,
+        "unpacked_size": 6302353,
+        "executable_file": "main_fa",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ga": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ga.zip",
+        "md5": "348dabb1b0a5c5bedef9a673b510526e",
+        "download_size": 4128906,
+        "unpacked_size": 5212445,
+        "executable_file": "main_ga",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "gl": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/gl.zip",
+        "md5": "c22507cab118ef9cad11f09247043a90",
+        "download_size": 4058338,
+        "unpacked_size": 5251550,
+        "executable_file": "main_gl",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "hr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/hr.zip",
+        "md5": "df2a8c63c536ddef67fdc0ca8342382b",
+        "download_size": 4828648,
+        "unpacked_size": 6086922,
+        "executable_file": "main_hr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ht": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ht.zip",
+        "md5": "5946913a11136eb0963d5da7d40e10de",
+        "download_size": 3825994,
+        "unpacked_size": 5015923,
+        "executable_file": "main_ht",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "hu": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/hu.zip",
+        "md5": "a19bc3b7e42582cdf66192a8555dd322",
+        "download_size": 4919204,
+        "unpacked_size": 6048330,
+        "executable_file": "main_hu",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "id": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/id.zip",
+        "md5": "7967755cf3ba896829ee2c7093ff0327",
+        "download_size": 18459528,
+        "unpacked_size": 28853105,
+        "executable_file": "main_id",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "is": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/is.zip",
+        "md5": "6f87dbf0725165070a249ca056b0fae1",
+        "download_size": 2322983,
+        "unpacked_size": 3154278,
+        "executable_file": "main_is",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ky": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ky.zip",
+        "md5": "c7c49337ab309ec4348fd479e47ca3be",
+        "download_size": 4851434,
+        "unpacked_size": 6715416,
+        "executable_file": "main_ky",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "la": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/la.zip",
+        "md5": "a10b2a741878829b6c47225f50c38ffc",
+        "download_size": 4137434,
+        "unpacked_size": 5532002,
+        "executable_file": "main_la",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "lt": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/lt.zip",
+        "md5": "7b8851f4548d4b902c62394d11e60e33",
+        "download_size": 4894177,
+        "unpacked_size": 5958834,
+        "executable_file": "main_lt",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "lv": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/lv.zip",
+        "md5": "8d5ed9ce8c19d4ff5ba8f7f21f980caf",
+        "download_size": 4954812,
+        "unpacked_size": 6013245,
+        "executable_file": "main_lv",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "mg": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/mg.zip",
+        "md5": "9e79f2e5df8b0a88e7fbe5cbffd0b543",
+        "download_size": 3587142,
+        "unpacked_size": 4729809,
+        "executable_file": "main_mg",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "mk": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/mk.zip",
+        "md5": "304c004e0e46cba300248bb06da48106",
+        "download_size": 4940788,
+        "unpacked_size": 6918056,
+        "executable_file": "main_mk",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "mn": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/mn.zip",
+        "md5": "cd52d7931a189bd8f19043f42fefde10",
+        "download_size": 4715213,
+        "unpacked_size": 6598384,
+        "executable_file": "main_mn",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ms": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ms.zip",
+        "md5": "849d7847c3492d1c6a547f53ebce33df",
+        "download_size": 2987908,
+        "unpacked_size": 3968458,
+        "executable_file": "main_ms",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "mt": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/mt.zip",
+        "md5": "82ffd3d320204429db2a6c823a562f3c",
+        "download_size": 6331983,
+        "unpacked_size": 14245366,
+        "executable_file": "main_mt",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "nl": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/nl.zip",
+        "md5": "a03863cdfd9ca98cd60fa4692401d897",
+        "download_size": 5173018,
+        "unpacked_size": 6443743,
+        "executable_file": "main_nl",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sk": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sk.zip",
+        "md5": "fd58007fdfa5463e1ed117a5bfeac56d",
+        "download_size": 5283210,
+        "unpacked_size": 7821832,
+        "executable_file": "main_sk",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sl": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sl.zip",
+        "md5": "0963984fe2b18f04a70679eac6d1661d",
+        "download_size": 4595375,
+        "unpacked_size": 5820504,
+        "executable_file": "main_sl",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sq": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sq.zip",
+        "md5": "032f84009a36f90341c18cb29a66ceed",
+        "download_size": 4449602,
+        "unpacked_size": 5728859,
+        "executable_file": "main_sq",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "vi": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/vi.zip",
+        "md5": "c0272fdedb599d7176017661e907abc8",
+        "download_size": 1913333,
+        "unpacked_size": 7297506,
+        "executable_file": "main_vi",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ba": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ba.zip",
+        "md5": "6684287d6f710b4151c4f0d722edf869",
+        "download_size": 9549912,
+        "unpacked_size": 18807347,
+        "executable_file": "main_ba",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tl": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tl.zip",
+        "md5": "1003922f1389375dd098628e0f762df6",
+        "download_size": 4212241,
+        "unpacked_size": 5492984,
+        "executable_file": "main_tl",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "udm": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/udm.zip",
+        "md5": "6cc9b155b00bbe1bfa5e0c752005d8a8",
+        "download_size": 7502845,
+        "unpacked_size": 15803249,
+        "executable_file": "main_udm",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "mhr": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/mhr.zip",
+        "md5": "0d540ae1e14cc2fbc42cb5e0a325ec02",
+        "download_size": 8952038,
+        "unpacked_size": 18873868,
+        "executable_file": "main_mhr",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "sah": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/sah.zip",
+        "md5": "2982e35e72884cbf15cb9b2ee7224d2c",
+        "download_size": 6674402,
+        "unpacked_size": 14851412,
+        "executable_file": "main_sah",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "chv": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/chv.zip",
+        "md5": "eebea66e496596cbeb2f47be4ae16e4c",
+        "download_size": 6777704,
+        "unpacked_size": 15859097,
+        "executable_file": "main_chv",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "hi": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/hi.zip",
+        "md5": "b4eef8e9513d953bc2b45eae0084c03c",
+        "download_size": 7060428,
+        "unpacked_size": 13061576,
+        "executable_file": "main_hi",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "bn": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/bn.zip",
+        "md5": "0d7bb698fe2d444706d25cc7316a3b02",
+        "download_size": 6931482,
+        "unpacked_size": 13451304,
+        "executable_file": "main_bn",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ne": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ne.zip",
+        "md5": "d8e86bd259471a83e2c38075a0a8ae55",
+        "download_size": 5007454,
+        "unpacked_size": 10312264,
+        "executable_file": "main_ne",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ta": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ta.zip",
+        "md5": "52546201f99c77ac35faa9269d9a3aee",
+        "download_size": 6023194,
+        "unpacked_size": 13332988,
+        "executable_file": "main_ta",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "te": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/te.zip",
+        "md5": "fb9ed59967eaa575823090352fc10e7c",
+        "download_size": 5471765,
+        "unpacked_size": 11583585,
+        "executable_file": "main_te",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "zu": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/zu.zip",
+        "md5": "7d3b56b31192bfa5905875b14b18f98d",
+        "download_size": 4899823,
+        "unpacked_size": 6188217,
+        "executable_file": "main_zu",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ko": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ko.zip",
+        "md5": "7cb31d955b71d0f7cce08cd7cb95c5ca",
+        "download_size": 8195999,
+        "unpacked_size": 18681533,
+        "executable_file": "main_ko",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "zh": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/zh.zip",
+        "md5": "aa3e5f87ce8e9fb93948b6dfb5faf488",
+        "download_size": 10653008,
+        "unpacked_size": 19432749,
+        "executable_file": "main_zh",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "ja": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/ja.zip",
+        "md5": "46083ba2701aaa5516fb62edbe448df2",
+        "download_size": 13141088,
+        "unpacked_size": 25827139,
+        "executable_file": "main_ja",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tk": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tk.zip",
+        "md5": "461b7773718d640a463076f4664ba8a6",
+        "download_size": 13982436,
+        "unpacked_size": 21009710,
+        "executable_file": "main_tk",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "th": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/th.zip",
+        "md5": "930e6bb274a4eef81998b25f91201c16",
+        "download_size": 16823545,
+        "unpacked_size": 27987434,
+        "executable_file": "main_th",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "kjh": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/kjh.zip",
+        "md5": "00a29dad5934a7bf5a932d464f680a26",
+        "download_size": 4312871,
+        "unpacked_size": 10004076,
+        "executable_file": "main_kjh",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "os": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/os.zip",
+        "md5": "cd58e660d91d977b30f56183afc2f67c",
+        "download_size": 8292852,
+        "unpacked_size": 16868807,
+        "executable_file": "main_os",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "os-Digo": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/os.zip",
+        "md5": "cd58e660d91d977b30f56183afc2f67c",
+        "download_size": 8292852,
+        "unpacked_size": 16868807,
+        "executable_file": "main_os",
+        "is_zip": true
+      },
+      "blacklist": null
+    },
+    "tyv": {
+      "main": {
+        "url": "https://github.com/huecoder/YuriKeyboard/releases/download/yandex-mirror-assets/tyv.zip",
+        "md5": "37376a9c158ef41e39584c33961733dd",
+        "download_size": 8951153,
+        "unpacked_size": 20680429,
+        "executable_file": "main_tyv",
+        "is_zip": true
+      },
+      "blacklist": null
+    }
+  }
+}

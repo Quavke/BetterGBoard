@@ -1,0 +1,283 @@
+name: Sync & Release
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'overlay/**'
+      - 'scripts/**'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream jasonwu1994/Gboard-patches tag (leave empty for latest release)'
+        required: false
+        type: string
+        default: ''
+      force_rebuild:
+        description: 'Force rebuild and publish even if upstream tag and overlay are unchanged'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: sync-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-release:
+    name: Sync upstream & build Morphe bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Run Python overlay unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Resolve upstream release and version state
+        id: check
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+          INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          def run_git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True)
+
+          input_tag = os.environ.get("INPUT_UPSTREAM_TAG", "").strip()
+          force_rebuild = os.environ.get("INPUT_FORCE_REBUILD", "").lower() == "true"
+
+          if input_tag:
+              upstream_tag = input_tag
+          else:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/jasonwu1994/Gboard-patches/releases/latest",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "BetterGBoard-SyncRelease",
+                  },
+              )
+              token = os.environ.get("GH_API_TOKEN", "").strip()
+              if token:
+                  req.add_header("Authorization", f"Bearer {token}")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  release_data = json.loads(resp.read().decode("utf-8"))
+              upstream_tag = str(release_data["tag_name"]).strip()
+
+          if not re.fullmatch(r"v[0-9][0-9A-Za-z._-]*", upstream_tag):
+              raise SystemExit(f"Unexpected upstream tag format: {upstream_tag!r}")
+
+          tree_listing = run_git("ls-tree", "-r", "--full-tree", "HEAD", "--", "overlay", "scripts/apply_overlay.py")
+          overlay_sha = hashlib.sha256(tree_listing.encode("utf-8")).hexdigest()
+
+          state_path = Path(".upstream-state.json")
+          state = {}
+          if state_path.is_file():
+              state = json.loads(state_path.read_text(encoding="utf-8"))
+
+          prev_tag = str(state.get("upstream_tag", "")).strip()
+          prev_sha = str(state.get("overlay_sha", "")).strip()
+          prev_rev = int(state.get("overlay_revision", 0) or 0)
+
+          should_build = force_rebuild or (upstream_tag != prev_tag) or (overlay_sha != prev_sha)
+
+          base_version = upstream_tag[1:]
+          existing_tags = set(run_git("tag", "-l").splitlines())
+
+          max_existing_rev = -1
+          if f"v{base_version}" in existing_tags:
+              max_existing_rev = 0
+          rev_prefix = f"v{base_version}."
+          for tag in existing_tags:
+              if tag.startswith(rev_prefix):
+                  suffix = tag[len(rev_prefix):]
+                  if suffix.isdigit():
+                      max_existing_rev = max(max_existing_rev, int(suffix))
+
+          if upstream_tag != prev_tag and max_existing_rev < 0:
+              next_rev = 0
+          elif upstream_tag == prev_tag and prev_rev == 0 and max_existing_rev < 0:
+              next_rev = 0
+          else:
+              baseline_rev = max(max_existing_rev, prev_rev if upstream_tag == prev_tag else 0)
+              next_rev = baseline_rev + 1
+
+          target_version = base_version if next_rev == 0 else f"{base_version}.{next_rev}"
+          release_tag = f"v{target_version}"
+
+          print(f"upstream_tag={upstream_tag}")
+          print(f"overlay_sha={overlay_sha}")
+          print(f"should_build={should_build}")
+          print(f"overlay_revision={next_rev}")
+          print(f"version={target_version}")
+          print(f"release_tag={release_tag}")
+
+          gh_out = Path(os.environ["GITHUB_OUTPUT"])
+          with gh_out.open("a", encoding="utf-8") as fh:
+              fh.write(f"upstream_tag={upstream_tag}\n")
+              fh.write(f"overlay_sha={overlay_sha}\n")
+              fh.write(f"should_build={'true' if should_build else 'false'}\n")
+              fh.write(f"overlay_revision={next_rev}\n")
+              fh.write(f"version={target_version}\n")
+              fh.write(f"release_tag={release_tag}\n")
+          PY
+
+      - name: Skip build when already up to date
+        if: steps.check.outputs.should_build != 'true'
+        run: |
+          echo "Already up to date for upstream ${{ steps.check.outputs.upstream_tag }} (overlay_sha=${{ steps.check.outputs.overlay_sha }}). Skipping build."
+
+      - name: Verify MORPHE_PACKAGES_TOKEN secret
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          MORPHE_PACKAGES_TOKEN: ${{ secrets.MORPHE_PACKAGES_TOKEN }}
+        run: |
+          if [ -z "${MORPHE_PACKAGES_TOKEN}" ]; then
+            echo "::error::Missing required repository secret MORPHE_PACKAGES_TOKEN."
+            echo "Upstream jasonwu1994/Gboard-patches downloads app.morphe.patches from https://maven.pkg.github.com/MorpheApp/registry."
+            echo "Create a Classic GitHub PAT with the 'read:packages' scope and add it under:"
+            echo "  Settings -> Secrets and variables -> Actions -> New repository secret -> MORPHE_PACKAGES_TOKEN"
+            exit 1
+          fi
+
+      - name: Setup Java 21
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle cache
+        if: steps.check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Apply overlay, test, and build Morphe bundle
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GITHUB_ACTOR: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ secrets.MORPHE_PACKAGES_TOKEN }}
+        run: |
+          bash scripts/build_with_upstream.sh \
+            --upstream-tag "${{ steps.check.outputs.upstream_tag }}" \
+            --repo-slug "${{ github.repository }}" \
+            --version-override "${{ steps.check.outputs.version }}" \
+            --release-tag "${{ steps.check.outputs.release_tag }}" \
+            --work-dir build/upstream \
+            --output-dir build/dist
+
+      - name: Validate built bundle and metadata
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          EXPECTED_VERSION: ${{ steps.check.outputs.version }}
+          EXPECTED_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          repo_slug = os.environ["REPO_SLUG"]
+          version = os.environ["EXPECTED_VERSION"]
+          tag = os.environ["EXPECTED_TAG"]
+
+          dist = Path("build/dist")
+          bundle_path = dist / "patches-bundle.json"
+          list_path = dist / "patches-list.json"
+          mpp_path = dist / f"patches-{version}.mpp"
+
+          if not mpp_path.is_file() or mpp_path.stat().st_size == 0:
+              raise SystemExit(f"Expected non-empty bundle file missing: {mpp_path}")
+
+          raw_bundle = bundle_path.read_bytes()
+          if raw_bundle.startswith(b"\xef\xbb\xbf"):
+              raise SystemExit("patches-bundle.json must not contain a UTF-8 BOM")
+          bundle = json.loads(raw_bundle.decode("utf-8"))
+
+          expected_url = f"https://github.com/{repo_slug}/releases/download/{tag}/patches-{version}.mpp"
+          if bundle.get("version") != version:
+              raise SystemExit(f"patches-bundle.json version mismatch: {bundle.get('version')!r} != {version!r}")
+          if bundle.get("download_url") != expected_url:
+              raise SystemExit(f"patches-bundle.json download_url mismatch: {bundle.get('download_url')!r} != {expected_url!r}")
+          if bundle.get("signature_download_url", "") != "":
+              raise SystemExit("patches-bundle.json signature_download_url must be empty")
+
+          raw_list = list_path.read_bytes()
+          if raw_list.startswith(b"\xef\xbb\xbf"):
+              raise SystemExit("patches-list.json must not contain a UTF-8 BOM")
+          patches_list = json.loads(raw_list.decode("utf-8"))
+          patch_names = {p.get("name") for p in patches_list.get("patches", [])}
+          if "Yandex T9 Prediction" not in patch_names:
+              raise SystemExit("patches-list.json is missing 'Yandex T9 Prediction'")
+
+          notes = str(bundle.get("description", "")).strip()
+          if not notes:
+              notes = f"BetterGBoard release {tag}."
+          Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Validated {mpp_path.name} ({mpp_path.stat().st_size} bytes) with {len(patch_names)} patches.")
+          PY
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check.outputs.release_tag }}
+          name: BetterGBoard ${{ steps.check.outputs.release_tag }}
+          body_path: release-notes.md
+          files: |
+            build/dist/patches-${{ steps.check.outputs.version }}.mpp
+
+      - name: Commit updated Morphe metadata and upstream state
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          OVERLAY_REVISION: ${{ steps.check.outputs.overlay_revision }}
+          OVERLAY_SHA: ${{ steps.check.outputs.overlay_sha }}
+          PUBLISHED_VERSION: ${{ steps.check.outputs.version }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          cp build/dist/patches-bundle.json patches-bundle.json
+          cp build/dist/patches-list.json patches-list.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          state = {
+              "upstream_tag": os.environ["UPSTREAM_TAG"],
+              "overlay_revision": int(os.environ["OVERLAY_REVISION"]),
+              "overlay_sha": os.environ["OVERLAY_SHA"],
+              "published_version": os.environ["PUBLISHED_VERSION"],
+          }
+          Path(".upstream-state.json").write_text(
+              json.dumps(state, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches-bundle.json patches-list.json .upstream-state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish ${RELEASE_TAG} (upstream ${UPSTREAM_TAG}) [skip ci]"
+            git push origin HEAD:main
+          fi
