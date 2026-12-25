@@ -22,7 +22,7 @@ RUNTIME_CALL_ENTRIES: list[tuple[str, str]] = [
     (
         "YANDEX_T9_RUNTIME_ON_INPUT_VIEW_STARTED",
         "Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;"
-        "->onInputViewStarted(Ljava/lang/Object;Landroid/view/inputmethod/EditorInfo;Z)V",
+        "->onInputViewStarted(Ljava/lang/Object;Landroid/view/View;Landroid/view/inputmethod/EditorInfo;Z)V",
     ),
     (
         "YANDEX_T9_RUNTIME_ON_SELECTION_UPDATED",
@@ -228,18 +228,30 @@ def patch_runtime_abi(upstream_dir: Path) -> None:
         raise RuntimeError(f"Could not locate RuntimeCallId enum in {abi_path}")
 
     body = match.group(2)
+    updated_body = body
     missing_lines = []
     for name, abi in RUNTIME_CALL_ENTRIES:
-        if re.search(rf"\b{re.escape(name)}\s*\(", body):
+        entry_pattern = re.compile(
+            rf'(^[ \t]*{re.escape(name)}\s*\(\s*")([^"]*)("\s*\)\s*,?)',
+            re.MULTILINE,
+        )
+        if entry_pattern.search(updated_body):
+            updated_body = entry_pattern.sub(
+                lambda m, target=abi: f"{m.group(1)}{target}{m.group(3)}",
+                updated_body,
+                count=1,
+            )
             continue
         missing_lines.append(f'    {name}("{abi}"),')
 
     if missing_lines:
-        stripped = body.rstrip()
+        stripped = updated_body.rstrip()
         if stripped and not stripped.endswith(","):
             stripped += ","
-        new_body = stripped + "\n" + "\n".join(missing_lines)
-        content = content[: match.start()] + match.group(1) + new_body + match.group(3) + content[match.end() :]
+        updated_body = stripped + "\n" + "\n".join(missing_lines)
+
+    if updated_body != body:
+        content = content[: match.start()] + match.group(1) + updated_body + match.group(3) + content[match.end() :]
         write_text_lf(abi_path, content)
 
 
