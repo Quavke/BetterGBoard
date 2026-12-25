@@ -9,6 +9,7 @@ import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -22,6 +23,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 
 /**
@@ -29,10 +31,12 @@ import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
  * atop Gboard's keyboard panel inside its {@code InputView} {@link FrameLayout}.
  */
 public final class YandexT9CandidateBarView {
+    private static final String TAG = "YandexT9CandidateBar";
     public static final String BAR_TAG = "gboard-patches-yandex-t9-bar";
     public static final String SWIPE_TRAIL_TAG = "gboard-patches-yandex-t9-swipe-trail";
 
     private static final int BAR_HEIGHT_DP = 44;
+    private static final int MIN_BODY_SOFT_KEYBOARD_HEIGHT_DP = 88;
     private static final int MAX_CANDIDATE_CHIPS = 5;
     private static final int MAX_NEURO_PREVIEW_CHARS = 28;
 
@@ -52,22 +56,106 @@ public final class YandexT9CandidateBarView {
     }
 
     public static Placement resolvePlacement(View inputView) {
+        return resolvePlacement(inputView, null);
+    }
+
+    public static Placement resolvePlacement(View inputView, View activeSoftKeyboardView) {
         if (!(inputView instanceof FrameLayout)) {
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_BAR_PLACEMENT_NULL,
+                    inputView == null ? "inputView=null" : ("inputView=" + inputView.getClass().getSimpleName()));
             return null;
         }
         FrameLayout host = (FrameLayout) inputView;
         if (host.getWidth() <= 0 || host.getHeight() <= 0 || !host.isAttachedToWindow()) {
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_BAR_PLACEMENT_NULL,
+                    "host=" + host.getWidth() + "x" + host.getHeight() + " attached=" + host.isAttachedToWindow());
             return null;
         }
         int[] hostLocation = new int[2];
         host.getLocationOnScreen(hostLocation);
+        Context context = host.getContext();
         int keyboardTop = findKeyboardPanelTop(
                 host, host, hostLocation[1], Integer.MAX_VALUE, 0);
-        if (keyboardTop == Integer.MAX_VALUE) {
+        if (keyboardTop != Integer.MAX_VALUE) {
+            int topMargin = Math.max(0, keyboardTop - hostLocation[1] + dp(context, 4));
+            return new Placement(host, topMargin);
+        }
+
+        // Fallback 1: use caller-supplied attached body SoftKeyboardView screen top.
+        Placement softFallback = resolveFromSoftKeyboardView(host, hostLocation[1], activeSoftKeyboardView);
+        if (softFallback != null) {
+            return softFallback;
+        }
+
+        // Fallback 2: locate an attached body SoftKeyboardView inside host.
+        View discoveredBody = findAttachedBodySoftKeyboardView(host, context, 0);
+        softFallback = resolveFromSoftKeyboardView(host, hostLocation[1], discoveredBody);
+        if (softFallback != null) {
+            return softFallback;
+        }
+
+        // Fallback 3: relaxed panel search for large bottom nav insets (>48dp) or floating mode.
+        int relaxedTop = findKeyboardPanelTopRelaxed(
+                host, host, hostLocation[1], Integer.MAX_VALUE, 0);
+        if (relaxedTop != Integer.MAX_VALUE) {
+            int topMargin = Math.max(0, relaxedTop - hostLocation[1] + dp(context, 4));
+            return new Placement(host, topMargin);
+        }
+
+        YandexT9Diagnostics.recordBypass(
+                YandexT9Diagnostics.BYPASS_BAR_PLACEMENT_NULL,
+                "keyboardTop=MAX host=" + host.getWidth() + "x" + host.getHeight()
+                        + " softKb=" + (activeSoftKeyboardView == null ? "null"
+                        : activeSoftKeyboardView.getWidth() + "x" + activeSoftKeyboardView.getHeight()));
+        return null;
+    }
+
+    private static Placement resolveFromSoftKeyboardView(FrameLayout host, int hostScreenTop,
+            View softKeyboardView) {
+        if (softKeyboardView == null || !softKeyboardView.isAttachedToWindow()
+                || softKeyboardView.getVisibility() != View.VISIBLE) {
             return null;
         }
-        int topMargin = Math.max(0, keyboardTop - hostLocation[1] + dp(host.getContext(), 4));
+        Context context = host.getContext();
+        if (softKeyboardView.getHeight() < dp(context, MIN_BODY_SOFT_KEYBOARD_HEIGHT_DP)) {
+            return null;
+        }
+        int[] softLoc = new int[2];
+        softKeyboardView.getLocationOnScreen(softLoc);
+        int relTop = softLoc[1] - hostScreenTop;
+        int hostHeight = host.getHeight();
+        if (relTop < 0 || relTop >= hostHeight) {
+            return null;
+        }
+        int barHeightPx = dp(context, BAR_HEIGHT_DP);
+        int topMargin = relTop >= barHeightPx
+                ? Math.max(0, relTop - barHeightPx)
+                : Math.max(0, relTop);
         return new Placement(host, topMargin);
+    }
+
+    private static View findAttachedBodySoftKeyboardView(View current, Context context, int depth) {
+        if (current == null || depth > 16 || current.getVisibility() != View.VISIBLE
+                || !current.isAttachedToWindow()) {
+            return null;
+        }
+        String className = current.getClass().getName();
+        if ((className.endsWith(".SoftKeyboardView") || "SoftKeyboardView".equals(className))
+                && current.getHeight() >= dp(context, MIN_BODY_SOFT_KEYBOARD_HEIGHT_DP)) {
+            return current;
+        }
+        if (current instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) current;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findAttachedBodySoftKeyboardView(group.getChildAt(i), context, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     public static Handle showCandidates(
@@ -383,6 +471,37 @@ public final class YandexT9CandidateBarView {
         return bestScreenTop;
     }
 
+    private static int findKeyboardPanelTopRelaxed(FrameLayout host, View current,
+            int hostScreenTop, int bestScreenTop, int depth) {
+        if (current == null || depth > 16 || current.getVisibility() != View.VISIBLE
+                || !current.isAttachedToWindow()) {
+            return bestScreenTop;
+        }
+        Context context = host.getContext();
+        if (current != host
+                && !BAR_TAG.equals(current.getTag())
+                && current.getWidth() >= Math.round(host.getWidth() * 0.70f)
+                && current.getHeight() >= dp(context, 96)) {
+            int[] location = new int[2];
+            current.getLocationOnScreen(location);
+            int hostBottom = hostScreenTop + host.getHeight();
+            if (location[1] >= hostScreenTop
+                    && location[1] + current.getHeight() <= hostBottom + dp(context, 8)
+                    && location[1] + current.getHeight() >= hostBottom - dp(context, 160)) {
+                bestScreenTop = Math.min(bestScreenTop, location[1]);
+            }
+        }
+        if (current instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) current;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                bestScreenTop = findKeyboardPanelTopRelaxed(
+                        host, group.getChildAt(index), hostScreenTop,
+                        bestScreenTop, depth + 1);
+            }
+        }
+        return bestScreenTop;
+    }
+
     private static GradientDrawable rounded(int fillColor, int radiusPx,
             int strokeColor, int strokeWidthPx) {
         GradientDrawable drawable = new GradientDrawable();
@@ -406,8 +525,13 @@ public final class YandexT9CandidateBarView {
         }
         try {
             action.run();
-        } catch (Throwable ignored) {
-            // Candidate bar callbacks must never escape into Gboard.
+        } catch (Throwable t) {
+            try {
+                Log.w(TAG, "candidateBar callback failed", t);
+            } catch (Throwable ignored) {
+                // Pure-JVM fallback.
+            }
+            YandexT9Diagnostics.recordError("candidateBar", t);
         }
     }
 

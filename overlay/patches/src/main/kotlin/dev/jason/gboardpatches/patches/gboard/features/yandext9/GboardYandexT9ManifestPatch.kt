@@ -61,7 +61,7 @@ private fun copyYandexT9AssetsCatalog() = with(context) {
 internal const val YANDEX_T9_SETUP_ACTIVITY_CLASS =
     "dev.jason.gboardpatches.extension.yandext9.settings.YandexT9SetupActivity"
 internal const val YANDEX_T9_SETUP_ACTIVITY_THEME =
-    "@android:style/Theme.DeviceDefault.DayNight"
+    "@android:style/Theme.DeviceDefault"
 internal const val YANDEX_T9_ASSETS_CATALOG_RESOURCE_PATH =
     "yandex-t9-assets/assets-catalog.json"
 internal const val YANDEX_T9_ASSETS_CATALOG_TARGET_PATH =

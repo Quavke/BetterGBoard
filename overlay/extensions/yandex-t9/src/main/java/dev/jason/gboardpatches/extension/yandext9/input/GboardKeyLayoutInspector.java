@@ -2,12 +2,15 @@ package dev.jason.gboardpatches.extension.yandext9.input;
 
 import android.content.Context;
 import android.content.res.Resources;
+import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputMethodSubtype;
 import android.widget.TextView;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -18,7 +21,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 
 /**
@@ -28,7 +33,62 @@ import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
  */
 public final class GboardKeyLayoutInspector {
     public static final int MIN_ALPHABETIC_LETTER_KEYS = 15;
+    private static final String TAG = "YandexT9Layout";
     private static final int MAX_VIEW_TREE_DEPTH = 12;
+
+    private static final Set<String> PLACEHOLDER_LOCALES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("zz", "und", "mul", "zxx", "root")));
+
+    private static final String[][] SPACEBAR_LANGUAGE_HINTS = {
+            {"україн", "uk"}, {"украин", "uk"}, {"ukrain", "uk"},
+            {"беларус", "be"}, {"белорус", "be"}, {"belarus", "be"},
+            {"қазақ", "kk"}, {"казах", "kk"}, {"kazakh", "kk"},
+            {"българ", "bg"}, {"болгар", "bg"}, {"bulgar", "bg"},
+            {"српск", "sr"}, {"серб", "sr"}, {"serb", "sr"},
+            {"македон", "mk"}, {"macedon", "mk"},
+            {"кыргыз", "ky"}, {"киргиз", "ky"}, {"kyrgyz", "ky"},
+            {"татар", "tt"}, {"tatar", "tt"},
+            {"русск", "ru"}, {"russian", "ru"}, {"йцукен", "ru"},
+            {"english", "en"}, {"английск", "en"},
+            {"deutsch", "de"}, {"german", "de"}, {"немецк", "de"},
+            {"français", "fr"}, {"francais", "fr"}, {"french", "fr"}, {"француз", "fr"},
+            {"español", "es"}, {"espanol", "es"}, {"spanish", "es"}, {"испанск", "es"},
+            {"türkçe", "tr"}, {"turkce", "tr"}, {"turkish", "tr"}, {"турецк", "tr"},
+            {"polski", "pl"}, {"polish", "pl"}, {"польск", "pl"},
+            {"italiano", "it"}, {"italian", "it"}, {"итальян", "it"},
+            {"português", "pt"}, {"portugues", "pt"}, {"portuguese", "pt"}, {"португал", "pt"},
+            {"nederlands", "nl"}, {"dutch", "nl"}, {"нидерланд", "nl"},
+            {"čeština", "cs"}, {"cestina", "cs"}, {"czech", "cs"}, {"чешск", "cs"},
+            {"svenska", "sv"}, {"swedish", "sv"},
+            {"română", "ro"}, {"romana", "ro"}, {"romanian", "ro"},
+            {"magyar", "hu"}, {"hungarian", "hu"},
+            {"suomi", "fi"}, {"finnish", "fi"},
+            {"indonesia", "id"},
+            {"tiếng việt", "vi"}, {"vietnamese", "vi"},
+            {"ελλην", "el"}, {"greek", "el"},
+            {"עברית", "he"}, {"hebrew", "he"},
+            {"العربية", "ar"}, {"arabic", "ar"},
+            {"فارسی", "fa"}, {"persian", "fa"},
+            {"ქართული", "ka"}, {"georgian", "ka"},
+            {"հայերեն", "hy"}, {"armenian", "hy"},
+            {"हिन्दी", "hi"}, {"hindi", "hi"}
+    };
+
+    // Generic layout fallbacks (checked only when no explicit language name matched).
+    private static final String[][] SPACEBAR_LAYOUT_HINTS = {
+            {"qwertz", "de"},
+            {"azerty", "fr"},
+            {"qwerty", "en"}
+    };
+
+    private static final Map<Class<?>, SoftKeyViewAccess> SOFT_KEY_VIEW_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<Class<?>, SoftKeyViewAccess>());
+    private static final Map<Class<?>, SoftKeyDefAccess> SOFT_KEY_DEF_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<Class<?>, SoftKeyDefAccess>());
+    private static final Map<Class<?>, ActionDefAccess> ACTION_DEF_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<Class<?>, ActionDefAccess>());
+    private static final Map<Class<?>, KeyDataAccess> KEY_DATA_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<Class<?>, KeyDataAccess>());
 
     private static final Set<String> CYRILLIC_LOCALES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
@@ -260,16 +320,29 @@ public final class GboardKeyLayoutInspector {
 
         List<KeyInfo> keys = new ArrayList<>(48);
         List<Integer> letterCodePoints = new ArrayList<>(40);
+        InspectStats stats = new InspectStats();
         collectSoftKeyViews(root, rootLocation[0], rootLocation[1], rootWidth, rootHeight,
-                0, keys, letterCodePoints);
-
-        if (keys.isEmpty()) {
-            return null;
-        }
+                0, keys, letterCodePoints, stats);
 
         String subtypeLocale = readCurrentSubtypeLocale(context);
-        String detectedLocale = detectLocale(letterCodePoints, subtypeLocale);
-        return new LayoutSnapshot(rootWidth, rootHeight, detectedLocale, keys);
+        String spacebarLabel = findSpacebarLabel(keys);
+        String detectedLocale = detectLocale(letterCodePoints, subtypeLocale, spacebarLabel);
+
+        LayoutSnapshot snapshot = keys.isEmpty()
+                ? null
+                : new LayoutSnapshot(rootWidth, rootHeight, detectedLocale, keys);
+
+        YandexT9Diagnostics.recordLayoutInspection(
+                softKeyboardView.getClass().getSimpleName(),
+                rootWidth,
+                rootHeight,
+                stats.softKeyCount,
+                snapshot != null ? snapshot.letterKeyCount : 0,
+                stats.describeLabelSource(),
+                subtypeLocale,
+                detectedLocale);
+
+        return snapshot;
     }
 
     /**
@@ -278,8 +351,22 @@ public final class GboardKeyLayoutInspector {
      */
     public static String detectLocale(Collection<Integer> letterCodePoints,
             String imeSubtypeLocaleTag) {
+        return detectLocale(letterCodePoints, imeSubtypeLocaleTag, null);
+    }
+
+    /**
+     * Pure-Java locale inference combining observed key alphabet code points, spacebar language
+     * hint label, and Android's current IME subtype language tag (filtering placeholder tags like
+     * {@code "zz"} / {@code "und"}).
+     */
+    public static String detectLocale(Collection<Integer> letterCodePoints,
+            String imeSubtypeLocaleTag, String spacebarLabel) {
         String subtypeBase = normalizePrimaryLanguage(imeSubtypeLocaleTag);
         if (letterCodePoints == null || letterCodePoints.isEmpty()) {
+            String spaceHint = inferLocaleFromSpacebarLabel(spacebarLabel);
+            if (spaceHint != null) {
+                return spaceHint;
+            }
             return subtypeBase != null ? subtypeBase : "en";
         }
 
@@ -367,6 +454,10 @@ public final class GboardKeyLayoutInspector {
             if (hasUkSpecific) {
                 return "uk";
             }
+            String spaceHint = inferLocaleFromSpacebarLabel(spacebarLabel, true, false);
+            if (spaceHint != null) {
+                return spaceHint;
+            }
             if (subtypeBase != null && CYRILLIC_LOCALES.contains(subtypeBase)) {
                 return subtypeBase;
             }
@@ -374,6 +465,10 @@ public final class GboardKeyLayoutInspector {
         }
 
         if (latinCount >= 6) {
+            String spaceHint = inferLocaleFromSpacebarLabel(spacebarLabel, false, true);
+            if (spaceHint != null) {
+                return spaceHint;
+            }
             if (subtypeBase != null && !NON_LATIN_LOCALES.contains(subtypeBase)) {
                 return subtypeBase;
             }
@@ -402,6 +497,10 @@ public final class GboardKeyLayoutInspector {
             return "he";
         }
         if (arabicCount >= 6) {
+            String spaceHint = inferLocaleFromSpacebarLabel(spacebarLabel);
+            if ("fa".equals(spaceHint) || "ur".equals(spaceHint)) {
+                return spaceHint;
+            }
             return subtypeBase != null && ("fa".equals(subtypeBase) || "ur".equals(subtypeBase))
                     ? subtypeBase : "ar";
         }
@@ -415,6 +514,10 @@ public final class GboardKeyLayoutInspector {
             return "hi";
         }
 
+        String spaceHint = inferLocaleFromSpacebarLabel(spacebarLabel);
+        if (spaceHint != null) {
+            return spaceHint;
+        }
         return subtypeBase != null ? subtypeBase : "en";
     }
 
@@ -430,6 +533,9 @@ public final class GboardKeyLayoutInspector {
         int sep = normalized.indexOf('-');
         String primary = (sep > 0 ? normalized.substring(0, sep) : normalized)
                 .toLowerCase(Locale.ROOT);
+        if (primary.isEmpty() || PLACEHOLDER_LOCALES.contains(primary)) {
+            return null;
+        }
         if ("iw".equals(primary)) {
             return "he";
         }
@@ -439,12 +545,70 @@ public final class GboardKeyLayoutInspector {
         if ("ji".equals(primary)) {
             return "yi";
         }
-        return primary.isEmpty() ? null : primary;
+        return primary;
+    }
+
+    static String inferLocaleFromSpacebarLabel(String spacebarLabel) {
+        return inferLocaleFromSpacebarLabel(spacebarLabel, false, false);
+    }
+
+    static String inferLocaleFromSpacebarLabel(String spacebarLabel,
+            boolean requireCyrillic, boolean requireLatin) {
+        if (spacebarLabel == null) {
+            return null;
+        }
+        String lower = spacebarLabel.trim().toLowerCase(Locale.ROOT);
+        if (lower.isEmpty()) {
+            return null;
+        }
+        // Pick the earliest matching explicit language name in the spacebar label so bilingual
+        // labels like "Русский • Українська" or "Deutsch • English" always prefer primary first.
+        String explicit = findEarliestSpacebarHint(
+                lower, SPACEBAR_LANGUAGE_HINTS, requireCyrillic, requireLatin);
+        if (explicit != null) {
+            return explicit;
+        }
+        return findEarliestSpacebarHint(
+                lower, SPACEBAR_LAYOUT_HINTS, requireCyrillic, requireLatin);
+    }
+
+    private static String findEarliestSpacebarHint(String lower, String[][] hints,
+            boolean requireCyrillic, boolean requireLatin) {
+        int bestPos = Integer.MAX_VALUE;
+        String bestLocale = null;
+        for (String[] pair : hints) {
+            String locale = pair[1];
+            if (requireCyrillic && !CYRILLIC_LOCALES.contains(locale)) {
+                continue;
+            }
+            if (requireLatin && NON_LATIN_LOCALES.contains(locale)) {
+                continue;
+            }
+            int pos = lower.indexOf(pair[0]);
+            if (pos >= 0 && pos < bestPos) {
+                bestPos = pos;
+                bestLocale = locale;
+            }
+        }
+        return bestLocale;
+    }
+
+    private static String findSpacebarLabel(List<KeyInfo> keys) {
+        if (keys == null) {
+            return null;
+        }
+        for (KeyInfo key : keys) {
+            if (key != null && key.kind == KeyKind.SPACE
+                    && key.primaryText != null && !key.primaryText.trim().isEmpty()) {
+                return key.primaryText;
+            }
+        }
+        return null;
     }
 
     private static void collectSoftKeyViews(View current, int rootX, int rootY,
             int rootWidth, int rootHeight, int depth,
-            List<KeyInfo> outKeys, List<Integer> outLetterCodePoints) {
+            List<KeyInfo> outKeys, List<Integer> outLetterCodePoints, InspectStats stats) {
         if (current == null || depth > MAX_VIEW_TREE_DEPTH
                 || current.getVisibility() != View.VISIBLE
                 || current.getWidth() <= 0 || current.getHeight() <= 0) {
@@ -452,7 +616,8 @@ public final class GboardKeyLayoutInspector {
         }
 
         if (isSoftKeyView(current)) {
-            KeyInfo info = inspectSoftKeyView(current, rootX, rootY, rootWidth, rootHeight);
+            stats.softKeyCount++;
+            KeyInfo info = inspectSoftKeyView(current, rootX, rootY, rootWidth, rootHeight, stats);
             if (info != null) {
                 outKeys.add(info);
                 if (info.kind == KeyKind.LETTER && info.charCode > 0) {
@@ -467,7 +632,7 @@ public final class GboardKeyLayoutInspector {
             int childCount = group.getChildCount();
             for (int i = 0; i < childCount; i++) {
                 collectSoftKeyViews(group.getChildAt(i), rootX, rootY, rootWidth, rootHeight,
-                        depth + 1, outKeys, outLetterCodePoints);
+                        depth + 1, outKeys, outLetterCodePoints, stats);
             }
         }
     }
@@ -478,7 +643,7 @@ public final class GboardKeyLayoutInspector {
     }
 
     private static KeyInfo inspectSoftKeyView(View keyView, int rootX, int rootY,
-            int rootWidth, int rootHeight) {
+            int rootWidth, int rootHeight, InspectStats stats) {
         int[] loc = new int[2];
         keyView.getLocationInWindow(loc);
         int x = loc[0] - rootX;
@@ -489,34 +654,66 @@ public final class GboardKeyLayoutInspector {
             return null;
         }
 
-        List<LabelCandidate> labels = new ArrayList<>(4);
-        collectVisibleTextViews(keyView, 0, labels);
+        List<LabelCandidate> tvLabels = new ArrayList<>(4);
+        collectVisibleTextViews(keyView, 0, tvLabels);
+        LabelCandidate tvPrimary = pickPrimaryLabel(tvLabels);
+        String tvPrimaryText = tvPrimary != null ? tvPrimary.text : "";
 
-        LabelCandidate primaryLabel = pickPrimaryLabel(labels);
-        String primaryText = primaryLabel != null ? primaryLabel.text : "";
+        SoftKeyDefInfo defInfo = extractSoftKeyDefFromView(keyView);
 
         CharSequence contentDescSeq = keyView.getContentDescription();
-        String contentDesc = contentDescSeq != null
-                ? contentDescSeq.toString().trim().toLowerCase(Locale.ROOT) : "";
+        String contentDescRaw = contentDescSeq != null ? contentDescSeq.toString().trim() : "";
+        String contentDescLower = contentDescRaw.toLowerCase(Locale.ROOT);
+        if (contentDescLower.isEmpty() && defInfo != null
+                && defInfo.defContentDesc != null && !defInfo.defContentDesc.isEmpty()) {
+            contentDescLower = defInfo.defContentDesc.toLowerCase(Locale.ROOT);
+        }
         String idName = resolveResourceEntryName(keyView);
+        boolean isControlId = matchesAny(idName, "space", "del", "backspace", "shift", "enter", "action");
 
-        // Single-letter labels take precedence unless explicitly marked as a control key.
-        if (!primaryText.isEmpty() && primaryText.codePointCount(0, primaryText.length()) == 1) {
-            int rawCp = primaryText.codePointAt(0);
-            if (Character.isLetter(rawCp) && !matchesAny(idName, "space", "del", "shift", "enter")) {
-                int lowerCp = Character.toLowerCase(rawCp);
-                boolean isUpper = Character.isUpperCase(rawCp);
-                int[] moreKeys = extractSecondaryChars(labels, primaryLabel, lowerCp);
-                return new KeyInfo(x, y, w, h, KeyKind.LETTER, primaryText, lowerCp, moreKeys, isUpper);
+        // Multi-source single-letter extraction: (a) TextView -> (b) SoftKeyDef -> (c) ContentDesc.
+        String letterText = null;
+        if (!isControlId) {
+            if (isSingleLetter(tvPrimaryText)) {
+                letterText = tvPrimaryText;
+                stats.textViewLetters++;
+            } else {
+                String defLetter = defInfo != null ? defInfo.pickPrimaryLetter() : null;
+                if (isSingleLetter(defLetter)) {
+                    letterText = defLetter;
+                    stats.softKeyDefLetters++;
+                } else if (isSingleLetter(contentDescRaw)) {
+                    letterText = contentDescRaw;
+                    stats.contentDescLetters++;
+                }
             }
         }
 
-        KeyKind kind = classifyControlKey(primaryText, contentDesc, idName, y, w, rootWidth, rootHeight);
+        if (letterText != null) {
+            int rawCp = letterText.codePointAt(0);
+            int lowerCp = Character.toLowerCase(rawCp);
+            boolean isUpper = Character.isUpperCase(rawCp);
+            int[] moreKeys = extractSecondaryChars(tvLabels, tvPrimary, defInfo, lowerCp);
+            return new KeyInfo(x, y, w, h, KeyKind.LETTER, letterText, lowerCp, moreKeys, isUpper);
+        }
+
+        String primaryText = tvPrimaryText;
+        if (primaryText.isEmpty() && defInfo != null) {
+            primaryText = defInfo.pickPrimaryDisplayLabel();
+        }
+        String pressPayload = defInfo != null ? defInfo.pressPayload : null;
+
+        KeyKind kind = classifyControlKey(
+                primaryText, pressPayload, contentDescLower, idName, y, w, rootWidth, rootHeight);
+        if (kind == KeyKind.SPACE && primaryText.isEmpty() && !contentDescRaw.isEmpty()
+                && inferLocaleFromSpacebarLabel(contentDescRaw) != null) {
+            primaryText = contentDescRaw;
+        }
         return new KeyInfo(x, y, w, h, kind, primaryText, 0, null, false);
     }
 
-    private static KeyKind classifyControlKey(String primaryText, String contentDesc,
-            String idName, int y, int width, int rootWidth, int rootHeight) {
+    private static KeyKind classifyControlKey(String primaryText, String pressPayload,
+            String contentDesc, String idName, int y, int width, int rootWidth, int rootHeight) {
         if (containsAnyToken(contentDesc, BACKSPACE_TOKENS)
                 || matchesAny(idName, "del", "backspace")
                 || "⌫".equals(primaryText) || "\u232b".equals(primaryText)) {
@@ -524,6 +721,7 @@ public final class GboardKeyLayoutInspector {
         }
         if (containsAnyToken(contentDesc, SPACE_TOKENS)
                 || matchesAny(idName, "space")
+                || " ".equals(pressPayload)
                 || (width >= Math.round(rootWidth * 0.25f) && y >= Math.round(rootHeight * 0.65f))) {
             return KeyKind.SPACE;
         }
@@ -534,6 +732,7 @@ public final class GboardKeyLayoutInspector {
         }
         if (containsAnyToken(contentDesc, ENTER_TOKENS)
                 || matchesAny(idName, "enter", "action")
+                || "\n".equals(pressPayload)
                 || "↵".equals(primaryText) || "⏎".equals(primaryText)) {
             return KeyKind.ENTER;
         }
@@ -588,19 +787,28 @@ public final class GboardKeyLayoutInspector {
     }
 
     private static int[] extractSecondaryChars(List<LabelCandidate> labels,
-            LabelCandidate primary, int primaryLowerCp) {
-        if (labels.size() <= 1) {
-            return new int[0];
-        }
+            LabelCandidate primary, SoftKeyDefInfo defInfo, int primaryLowerCp) {
         List<Integer> secondary = new ArrayList<>(2);
-        for (LabelCandidate candidate : labels) {
-            if (candidate == primary) {
-                continue;
+        if (labels != null) {
+            for (LabelCandidate candidate : labels) {
+                if (candidate == primary) {
+                    continue;
+                }
+                if (candidate.text.codePointCount(0, candidate.text.length()) == 1) {
+                    int cp = Character.toLowerCase(candidate.text.codePointAt(0));
+                    if (Character.isLetter(cp) && cp != primaryLowerCp && !secondary.contains(cp)) {
+                        secondary.add(Integer.valueOf(cp));
+                    }
+                }
             }
-            if (candidate.text.codePointCount(0, candidate.text.length()) == 1) {
-                int cp = Character.toLowerCase(candidate.text.codePointAt(0));
-                if (Character.isLetter(cp) && cp != primaryLowerCp && !secondary.contains(cp)) {
-                    secondary.add(Integer.valueOf(cp));
+        }
+        if (defInfo != null && defInfo.labels != null) {
+            for (String label : defInfo.labels) {
+                if (label != null && label.codePointCount(0, label.length()) == 1) {
+                    int cp = Character.toLowerCase(label.codePointAt(0));
+                    if (Character.isLetter(cp) && cp != primaryLowerCp && !secondary.contains(cp)) {
+                        secondary.add(Integer.valueOf(cp));
+                    }
                 }
             }
         }
@@ -633,7 +841,11 @@ public final class GboardKeyLayoutInspector {
             }
             String name = resources.getResourceEntryName(id);
             return name == null ? "" : name.toLowerCase(Locale.ROOT);
-        } catch (Throwable ignored) {
+        } catch (Resources.NotFoundException notFound) {
+            return "";
+        } catch (Throwable t) {
+            safeLogWarn("resolveResourceEntryName failed", t);
+            YandexT9Diagnostics.recordError("layout.resName", t);
             return "";
         }
     }
@@ -658,8 +870,621 @@ public final class GboardKeyLayoutInspector {
             }
             String legacy = subtype.getLocale();
             return (legacy != null && !legacy.isEmpty()) ? legacy : null;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            safeLogWarn("readCurrentSubtypeLocale failed", t);
+            YandexT9Diagnostics.recordError("layout.subtype", t);
             return null;
+        }
+    }
+
+    private static void safeLogWarn(String message, Throwable error) {
+        try {
+            Log.w(TAG, message, error);
+        } catch (Throwable ignored) {
+            // Pure-JVM test environments stub android.util.Log.
+        }
+    }
+
+    // ---- Structural SoftKeyView -> SoftKeyDef -> ActionDef reflection (zero obfuscated names) ----
+
+    private static SoftKeyDefInfo extractSoftKeyDefFromView(View softKeyView) {
+        if (softKeyView == null) {
+            return null;
+        }
+        try {
+            SoftKeyViewAccess access = getSoftKeyViewAccess(softKeyView.getClass());
+            return access.extract(softKeyView);
+        } catch (Throwable t) {
+            safeLogWarn("extractSoftKeyDefFromView failed", t);
+            YandexT9Diagnostics.recordError("layout.softKeyDef", t);
+            return null;
+        }
+    }
+
+    /**
+     * Pure-JVM testable structural extractor for a Gboard {@code SoftKeyDef} instance.
+     * Discovers labels ({@code List<CharSequence>} / {@code CharSequence[]}) and {@code PRESS}
+     * {@code ActionDef} payload strings purely by field/type structure with zero hardcoded
+     * obfuscated member names.
+     */
+    static SoftKeyDefInfo extractSoftKeyDefInfo(Object softKeyDef) {
+        if (softKeyDef == null) {
+            return null;
+        }
+        try {
+            SoftKeyDefAccess access = getSoftKeyDefAccess(softKeyDef.getClass());
+            return access.extract(softKeyDef);
+        } catch (Throwable t) {
+            safeLogWarn("extractSoftKeyDefInfo failed", t);
+            YandexT9Diagnostics.recordError("layout.softKeyDefInfo", t);
+            return null;
+        }
+    }
+
+    private static SoftKeyViewAccess getSoftKeyViewAccess(Class<?> viewClass) {
+        synchronized (SOFT_KEY_VIEW_CACHE) {
+            SoftKeyViewAccess cached = SOFT_KEY_VIEW_CACHE.get(viewClass);
+            if (cached != null) {
+                return cached;
+            }
+            SoftKeyViewAccess created = SoftKeyViewAccess.resolve(viewClass);
+            SOFT_KEY_VIEW_CACHE.put(viewClass, created);
+            return created;
+        }
+    }
+
+    private static SoftKeyDefAccess getSoftKeyDefAccess(Class<?> defClass) {
+        synchronized (SOFT_KEY_DEF_CACHE) {
+            SoftKeyDefAccess cached = SOFT_KEY_DEF_CACHE.get(defClass);
+            if (cached != null) {
+                return cached;
+            }
+            SoftKeyDefAccess created = SoftKeyDefAccess.resolve(defClass);
+            SOFT_KEY_DEF_CACHE.put(defClass, created);
+            return created;
+        }
+    }
+
+    private static ActionDefAccess getActionDefAccess(Class<?> actionClass) {
+        synchronized (ACTION_DEF_CACHE) {
+            ActionDefAccess cached = ACTION_DEF_CACHE.get(actionClass);
+            if (cached != null) {
+                return cached;
+            }
+            ActionDefAccess created = ActionDefAccess.resolve(actionClass);
+            ACTION_DEF_CACHE.put(actionClass, created);
+            return created;
+        }
+    }
+
+    private static KeyDataAccess getKeyDataAccess(Class<?> entryClass) {
+        synchronized (KEY_DATA_CACHE) {
+            KeyDataAccess cached = KEY_DATA_CACHE.get(entryClass);
+            if (cached != null) {
+                return cached;
+            }
+            KeyDataAccess created = KeyDataAccess.resolve(entryClass);
+            KEY_DATA_CACHE.put(entryClass, created);
+            return created;
+        }
+    }
+
+    private static boolean isExternalAppClass(Class<?> type) {
+        if (type == null || type.isPrimitive() || type.isArray() || type.isEnum()) {
+            return false;
+        }
+        String name = type.getName();
+        return !name.startsWith("java.")
+                && !name.startsWith("javax.")
+                && !name.startsWith("android.")
+                && !name.startsWith("androidx.");
+    }
+
+    private static boolean isObjectSequenceType(Class<?> type) {
+        if (List.class.isAssignableFrom(type)) {
+            return true;
+        }
+        return type.isArray() && !type.getComponentType().isPrimitive();
+    }
+
+    private static Object[] toElementArray(Object raw) {
+        if (raw instanceof List<?>) {
+            List<?> list = (List<?>) raw;
+            return list.isEmpty() ? null : list.toArray();
+        }
+        if (raw instanceof Object[]) {
+            Object[] arr = (Object[]) raw;
+            return arr.length == 0 ? null : arr;
+        }
+        return null;
+    }
+
+    private static boolean hasObjectSequenceField(Class<?> type) {
+        Class<?> current = type;
+        while (current != null && current != Object.class) {
+            for (Field field : current.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                if (isObjectSequenceType(field.getType())) {
+                    return true;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return false;
+    }
+
+    private static Object findEnumConstantByName(Class<?> enumClass, String name) {
+        if (enumClass == null || !enumClass.isEnum()) {
+            return null;
+        }
+        Object[] constants = enumClass.getEnumConstants();
+        if (constants == null) {
+            return null;
+        }
+        for (Object constant : constants) {
+            if (constant instanceof Enum<?> && name.equals(((Enum<?>) constant).name())) {
+                return constant;
+            }
+        }
+        return null;
+    }
+
+    static final class SoftKeyDefInfo {
+        final String pressPayload;
+        final List<String> labels;
+        final String defContentDesc;
+
+        SoftKeyDefInfo(String pressPayload, List<String> labels, String defContentDesc) {
+            this.pressPayload = pressPayload;
+            this.labels = labels == null ? Collections.<String>emptyList() : labels;
+            this.defContentDesc = defContentDesc == null ? "" : defContentDesc;
+        }
+
+        boolean hasAnyData() {
+            return (pressPayload != null && !pressPayload.isEmpty())
+                    || !labels.isEmpty()
+                    || !defContentDesc.isEmpty();
+        }
+
+        String pickPrimaryLetter() {
+            if (pressPayload != null) {
+                String trimmed = pressPayload.trim();
+                if (isSingleLetter(trimmed)) {
+                    int pressLower = Character.toLowerCase(trimmed.codePointAt(0));
+                    if (!Character.isUpperCase(trimmed.codePointAt(0))) {
+                        for (String label : labels) {
+                            if (isSingleLetter(label)) {
+                                int labelCp = label.codePointAt(0);
+                                if (Character.isUpperCase(labelCp)
+                                        && Character.toLowerCase(labelCp) == pressLower) {
+                                    return label;
+                                }
+                            }
+                        }
+                    }
+                    return trimmed;
+                }
+            }
+            for (String label : labels) {
+                if (isSingleLetter(label)) {
+                    return label;
+                }
+            }
+            return null;
+        }
+
+        String pickPrimaryDisplayLabel() {
+            if (!labels.isEmpty()) {
+                return labels.get(0);
+            }
+            if (pressPayload != null) {
+                String trimmed = pressPayload.trim();
+                if (!trimmed.isEmpty()) {
+                    return trimmed;
+                }
+            }
+            return "";
+        }
+    }
+
+    private static final class SoftKeyViewAccess {
+        private final Field primaryDefField;
+        private final Field[] fallbackDefFields;
+        private volatile Field resolvedFallbackField;
+
+        private SoftKeyViewAccess(Field primaryDefField, Field[] fallbackDefFields) {
+            this.primaryDefField = primaryDefField;
+            this.fallbackDefFields = fallbackDefFields;
+        }
+
+        static SoftKeyViewAccess resolve(Class<?> viewClass) {
+            Field primary = null;
+            List<Field> fallbacks = new ArrayList<>();
+            Class<?> current = viewClass;
+            while (current != null && current != View.class && current != Object.class) {
+                for (Field field : current.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> fieldType = field.getType();
+                    String typeName = fieldType.getName();
+                    if (typeName.endsWith(".SoftKeyDef")
+                            || "SoftKeyDef".equals(fieldType.getSimpleName())) {
+                        field.setAccessible(true);
+                        primary = field;
+                        break;
+                    }
+                    if (isExternalAppClass(fieldType) && hasObjectSequenceField(fieldType)) {
+                        field.setAccessible(true);
+                        fallbacks.add(field);
+                    }
+                }
+                if (primary != null) {
+                    break;
+                }
+                current = current.getSuperclass();
+            }
+            return new SoftKeyViewAccess(primary, fallbacks.toArray(new Field[0]));
+        }
+
+        SoftKeyDefInfo extract(View softKeyView) throws IllegalAccessException {
+            if (primaryDefField != null) {
+                Object def = primaryDefField.get(softKeyView);
+                return def != null ? extractSoftKeyDefInfo(def) : null;
+            }
+            Field cached = resolvedFallbackField;
+            if (cached != null) {
+                Object def = cached.get(softKeyView);
+                return def != null ? extractSoftKeyDefInfo(def) : null;
+            }
+            for (Field candidate : fallbackDefFields) {
+                Object def = candidate.get(softKeyView);
+                if (def == null) {
+                    continue;
+                }
+                SoftKeyDefInfo info = extractSoftKeyDefInfo(def);
+                if (info != null && info.hasAnyData()) {
+                    resolvedFallbackField = candidate;
+                    return info;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class SoftKeyDefAccess {
+        private final Field[] collectionFields;
+        private final Field[] stringFields;
+        private volatile Field cachedActionDefsField;
+        private volatile Field cachedLabelsField;
+
+        private SoftKeyDefAccess(Field[] collectionFields, Field[] stringFields) {
+            this.collectionFields = collectionFields;
+            this.stringFields = stringFields;
+        }
+
+        static SoftKeyDefAccess resolve(Class<?> defClass) {
+            List<Field> collections = new ArrayList<>();
+            List<Field> strings = new ArrayList<>();
+            Class<?> current = defClass;
+            while (current != null && current != Object.class) {
+                for (Field field : current.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> type = field.getType();
+                    if (isObjectSequenceType(type)) {
+                        field.setAccessible(true);
+                        collections.add(field);
+                    } else if (CharSequence.class.isAssignableFrom(type)) {
+                        field.setAccessible(true);
+                        strings.add(field);
+                    }
+                }
+                current = current.getSuperclass();
+            }
+            return new SoftKeyDefAccess(
+                    collections.toArray(new Field[0]),
+                    strings.toArray(new Field[0]));
+        }
+
+        SoftKeyDefInfo extract(Object softKeyDef) throws IllegalAccessException {
+            String pressPayload = extractPressPayload(softKeyDef);
+            List<String> labels = extractLabels(softKeyDef);
+            String desc = extractContentDesc(softKeyDef);
+            if (pressPayload == null && labels.isEmpty() && desc.isEmpty()) {
+                return null;
+            }
+            return new SoftKeyDefInfo(pressPayload, labels, desc);
+        }
+
+        private String extractPressPayload(Object softKeyDef) throws IllegalAccessException {
+            Field actionField = cachedActionDefsField;
+            if (actionField != null) {
+                return scanActionsForPressPayload(toElementArray(actionField.get(softKeyDef)));
+            }
+            Field knownLabels = cachedLabelsField;
+            for (Field field : collectionFields) {
+                if (field == knownLabels) {
+                    continue;
+                }
+                Object[] elements = toElementArray(field.get(softKeyDef));
+                if (elements == null) {
+                    continue;
+                }
+                Object first = firstNonNull(elements);
+                if (first == null || first instanceof CharSequence
+                        || first instanceof Number || first instanceof Boolean) {
+                    continue;
+                }
+                ActionDefAccess actionAccess = getActionDefAccess(first.getClass());
+                if (actionAccess.isValid()) {
+                    cachedActionDefsField = field;
+                    return scanActionsForPressPayload(elements);
+                }
+            }
+            return null;
+        }
+
+        private String scanActionsForPressPayload(Object[] actions) throws IllegalAccessException {
+            if (actions == null) {
+                return null;
+            }
+            for (Object action : actions) {
+                if (action == null) {
+                    continue;
+                }
+                ActionDefAccess actionAccess = getActionDefAccess(action.getClass());
+                if (!actionAccess.isValid() || !actionAccess.isPressAction(action)) {
+                    continue;
+                }
+                String payload = actionAccess.extractFirstPayload(action);
+                if (payload != null && !payload.isEmpty()) {
+                    return payload;
+                }
+            }
+            return null;
+        }
+
+        private List<String> extractLabels(Object softKeyDef) throws IllegalAccessException {
+            Field labelField = cachedLabelsField;
+            if (labelField != null) {
+                return collectNonEmptyLabels(toElementArray(labelField.get(softKeyDef)));
+            }
+            Field knownActions = cachedActionDefsField;
+            for (Field field : collectionFields) {
+                if (field == knownActions) {
+                    continue;
+                }
+                Object[] elements = toElementArray(field.get(softKeyDef));
+                if (elements == null) {
+                    continue;
+                }
+                Object first = firstNonNull(elements);
+                if (first instanceof CharSequence) {
+                    cachedLabelsField = field;
+                    return collectNonEmptyLabels(elements);
+                }
+            }
+            return Collections.emptyList();
+        }
+
+        private List<String> collectNonEmptyLabels(Object[] elements) {
+            if (elements == null) {
+                return Collections.emptyList();
+            }
+            List<String> out = new ArrayList<>(elements.length);
+            for (Object item : elements) {
+                if (item instanceof CharSequence) {
+                    String trimmed = item.toString().trim();
+                    if (!trimmed.isEmpty()) {
+                        out.add(trimmed);
+                    }
+                }
+            }
+            return out;
+        }
+
+        private String extractContentDesc(Object softKeyDef) throws IllegalAccessException {
+            for (Field field : stringFields) {
+                Object val = field.get(softKeyDef);
+                if (val instanceof CharSequence) {
+                    String trimmed = val.toString().trim();
+                    if (!trimmed.isEmpty()) {
+                        return trimmed;
+                    }
+                }
+            }
+            return "";
+        }
+
+        private static Object firstNonNull(Object[] elements) {
+            for (Object item : elements) {
+                if (item != null) {
+                    return item;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class ActionDefAccess {
+        private final Field actionTypeField;
+        private final Object pressEnumValue;
+        private final Field[] entryCollectionFields;
+        private volatile Field cachedKeyDatasField;
+
+        private ActionDefAccess(Field actionTypeField, Object pressEnumValue,
+                Field[] entryCollectionFields) {
+            this.actionTypeField = actionTypeField;
+            this.pressEnumValue = pressEnumValue;
+            this.entryCollectionFields = entryCollectionFields;
+        }
+
+        static ActionDefAccess resolve(Class<?> actionClass) {
+            Field typeField = null;
+            Object pressEnum = null;
+            List<Field> entryFields = new ArrayList<>();
+            Class<?> current = actionClass;
+            while (current != null && current != Object.class) {
+                for (Field field : current.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> ft = field.getType();
+                    if (typeField == null && ft.isEnum()) {
+                        Object press = findEnumConstantByName(ft, "PRESS");
+                        if (press != null) {
+                            field.setAccessible(true);
+                            typeField = field;
+                            pressEnum = press;
+                            continue;
+                        }
+                    }
+                    if (isObjectSequenceType(ft)
+                            && !(ft.isArray() && CharSequence.class.isAssignableFrom(ft.getComponentType()))) {
+                        field.setAccessible(true);
+                        entryFields.add(field);
+                    }
+                }
+                current = current.getSuperclass();
+            }
+            return new ActionDefAccess(typeField, pressEnum, entryFields.toArray(new Field[0]));
+        }
+
+        boolean isValid() {
+            return actionTypeField != null && pressEnumValue != null
+                    && entryCollectionFields.length > 0;
+        }
+
+        boolean isPressAction(Object action) throws IllegalAccessException {
+            return actionTypeField != null && actionTypeField.get(action) == pressEnumValue;
+        }
+
+        String extractFirstPayload(Object action) throws IllegalAccessException {
+            Field dataField = cachedKeyDatasField;
+            if (dataField != null) {
+                return extractPayloadFromEntries(toElementArray(dataField.get(action)));
+            }
+            for (Field field : entryCollectionFields) {
+                Object[] entries = toElementArray(field.get(action));
+                if (entries == null) {
+                    continue;
+                }
+                Object first = SoftKeyDefAccess.firstNonNull(entries);
+                if (first == null || first instanceof CharSequence
+                        || first instanceof Number || first instanceof Boolean
+                        || first instanceof Enum<?>) {
+                    continue;
+                }
+                KeyDataAccess keyDataAccess = getKeyDataAccess(first.getClass());
+                if (keyDataAccess.isValid()) {
+                    cachedKeyDatasField = field;
+                    return extractPayloadFromEntries(entries);
+                }
+            }
+            return null;
+        }
+
+        private String extractPayloadFromEntries(Object[] entries) throws IllegalAccessException {
+            if (entries == null) {
+                return null;
+            }
+            for (Object entry : entries) {
+                if (entry == null) {
+                    continue;
+                }
+                KeyDataAccess keyDataAccess = getKeyDataAccess(entry.getClass());
+                if (!keyDataAccess.isValid()) {
+                    continue;
+                }
+                String payload = keyDataAccess.extractPayload(entry);
+                if (payload != null && !payload.isEmpty()) {
+                    return payload;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class KeyDataAccess {
+        private final Field[] payloadFields;
+
+        private KeyDataAccess(Field[] payloadFields) {
+            this.payloadFields = payloadFields;
+        }
+
+        static KeyDataAccess resolve(Class<?> entryClass) {
+            List<Field> objectFields = new ArrayList<>();
+            List<Field> charSeqFields = new ArrayList<>();
+            Class<?> current = entryClass;
+            while (current != null && current != Object.class) {
+                for (Field field : current.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    Class<?> ft = field.getType();
+                    if (ft == Object.class) {
+                        field.setAccessible(true);
+                        objectFields.add(field);
+                    } else if (CharSequence.class.isAssignableFrom(ft)) {
+                        field.setAccessible(true);
+                        charSeqFields.add(field);
+                    }
+                }
+                current = current.getSuperclass();
+            }
+            List<Field> ordered = new ArrayList<>(objectFields.size() + charSeqFields.size());
+            ordered.addAll(objectFields);
+            ordered.addAll(charSeqFields);
+            return new KeyDataAccess(ordered.toArray(new Field[0]));
+        }
+
+        boolean isValid() {
+            return payloadFields.length > 0;
+        }
+
+        String extractPayload(Object entry) throws IllegalAccessException {
+            for (Field field : payloadFields) {
+                Object val = field.get(entry);
+                if (val instanceof CharSequence) {
+                    String str = val.toString();
+                    if (!str.isEmpty()) {
+                        return str;
+                    }
+                } else if (val instanceof Character) {
+                    return val.toString();
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class InspectStats {
+        int softKeyCount;
+        int textViewLetters;
+        int softKeyDefLetters;
+        int contentDescLetters;
+
+        String describeLabelSource() {
+            int sources = (textViewLetters > 0 ? 1 : 0)
+                    + (softKeyDefLetters > 0 ? 1 : 0)
+                    + (contentDescLetters > 0 ? 1 : 0);
+            if (sources == 0) {
+                return "None";
+            }
+            if (sources > 1) {
+                return "Mixed";
+            }
+            if (textViewLetters > 0) {
+                return "TextView";
+            }
+            if (softKeyDefLetters > 0) {
+                return "SoftKeyDef";
+            }
+            return "ContentDesc";
         }
     }
 

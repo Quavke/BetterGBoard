@@ -18,8 +18,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -333,6 +336,63 @@ public class YandexT9AssetManagerTest {
         } catch (IOException expected) {
             assertTrue(expected.getMessage().contains("Missing expected MD5"));
         }
+    }
+
+    @Test
+    public void getCatalogDoesNotPermanentlyCacheEmptyAfterTransientLoadFailure() throws Exception {
+        YandexT9Diagnostics.resetForTests();
+        File nativeDir = tempFolder.newFolder("native_retry");
+        File dataDir = tempFolder.newFolder("data_retry");
+
+        Map<String, YandexT9AssetCatalog.LanguagePack> langs = new LinkedHashMap<>();
+        langs.put("ru", new YandexT9AssetCatalog.LanguagePack(
+                "ru",
+                new YandexT9AssetCatalog.AssetFileEntry(
+                        "https://example.invalid/ru.zip", "abc", 10L, 20L, "main_ru", true),
+                null
+        ));
+        final YandexT9AssetCatalog populated = new YandexT9AssetCatalog(
+                1,
+                new YandexT9AssetCatalog.ApkSource("v9", "", 0L, ""),
+                Collections.<YandexT9AssetCatalog.NativeLibEntry>emptyList(),
+                Collections.<YandexT9AssetCatalog.NativeLibEntry>emptyList(),
+                Collections.<String, YandexT9AssetCatalog.AssetFileEntry>emptyMap(),
+                langs
+        );
+
+        final AtomicInteger attempts = new AtomicInteger();
+        YandexT9AssetManager manager = new YandexT9AssetManager(
+                nativeDir,
+                dataDir,
+                new YandexT9AssetManager.CatalogLoader() {
+                    @Override
+                    public YandexT9AssetCatalog load() throws IOException {
+                        int n = attempts.incrementAndGet();
+                        if (n == 1) {
+                            throw new IOException("transient asset read error");
+                        }
+                        if (n == 2) {
+                            return YandexT9AssetCatalog.empty();
+                        }
+                        return populated;
+                    }
+                }
+        );
+
+        // 1st attempt fails -> returns empty, records diagnostic error, does NOT cache empty
+        assertTrue(manager.getCatalog().getAllLanguageCodes().isEmpty());
+        assertEquals(1, attempts.get());
+        assertTrue(YandexT9Diagnostics.formatSummary().contains("assetCatalog"));
+
+        // 2nd attempt returns empty -> still does NOT cache empty
+        assertTrue(manager.getCatalog().getAllLanguageCodes().isEmpty());
+        assertEquals(2, attempts.get());
+
+        // 3rd attempt returns populated catalog -> cached for subsequent calls
+        assertEquals(Collections.singletonList("ru"), manager.getCatalog().getAllLanguageCodes());
+        assertEquals(3, attempts.get());
+        assertEquals(Collections.singletonList("ru"), manager.getCatalog().getAllLanguageCodes());
+        assertEquals(3, attempts.get());
     }
 
     private static byte[] buildZipBytes(String[][] entries) throws IOException {

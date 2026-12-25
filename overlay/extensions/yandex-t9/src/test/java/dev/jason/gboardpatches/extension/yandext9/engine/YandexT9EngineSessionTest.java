@@ -1,5 +1,6 @@
 package dev.jason.gboardpatches.extension.yandext9.engine;
 
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -19,16 +20,26 @@ import java.util.concurrent.TimeUnit;
 
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetCatalog;
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetManager;
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.proto.YandexProtoWire;
+import ru.yandex.androidkeyboard.llama.CompletionResult;
+import ru.yandex.androidkeyboard.llama.NativeBridge;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class YandexT9EngineSessionTest {
 
     @Rule
     public final TemporaryFolder tempFolder = new TemporaryFolder();
+
+    @Before
+    public void resetDiagnostics() {
+        YandexT9Diagnostics.resetForTests();
+    }
 
     @Test
     public void buildsBilingualRuEnMultiAutoccSessionsCachesProximityAndPropagatesAutocorrect()
@@ -207,6 +218,391 @@ public class YandexT9EngineSessionTest {
         assertFalse(engine.ensureLoadedForLocale("fr"));
     }
 
+    @Test
+    public void encodesProductionDictionaryOpenParamsAndRejectsEmptyDictFile() throws Exception {
+        TestFixture fixture = createFixture(true, false, false);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+        assertEquals(1, fakeOps.openParamPayloads.size());
+
+        YandexProtoWire.Reader r = new YandexProtoWire.Reader(fakeOps.openParamPayloads.get(0));
+        long dictSize = 0L;
+        boolean sawField4 = false;
+        boolean sawField6 = false;
+        boolean sawField34 = false;
+        float tapModelEffect = 0f;
+        float persEffect = 0f;
+        float maxRelGap = 0f;
+        int minPredLen = 0;
+        float maxDist = 0f;
+        boolean disableMainBlacklist = false;
+        float maxRelSwipeGap = 0f;
+
+        while (r.hasRemaining()) {
+            int tag = r.readTag();
+            switch (YandexProtoWire.getFieldNumber(tag)) {
+                case 3:
+                    dictSize = r.readInt64();
+                    break;
+                case 4:
+                    sawField4 = true;
+                    r.readBool();
+                    break;
+                case 6:
+                    sawField6 = true;
+                    r.readInt32();
+                    break;
+                case 10:
+                    tapModelEffect = r.readFloat();
+                    break;
+                case 11:
+                    persEffect = r.readFloat();
+                    break;
+                case 14:
+                    maxRelGap = r.readFloat();
+                    break;
+                case 15:
+                    minPredLen = r.readUInt32();
+                    break;
+                case 16:
+                    maxDist = r.readFloat();
+                    break;
+                case 18:
+                    disableMainBlacklist = r.readBool();
+                    break;
+                case 31:
+                    maxRelSwipeGap = r.readFloat();
+                    break;
+                case 34:
+                    sawField34 = true;
+                    r.readUInt32();
+                    break;
+                default:
+                    r.skipField(tag);
+                    break;
+            }
+        }
+
+        assertEquals(4L, dictSize);
+        assertFalse("Main dict must not be marked updatable", sawField4);
+        assertFalse("Main dict autocorrectType must stay C++ default 0", sawField6);
+        assertFalse("Main dict tapModelPredictFlags must stay 0", sawField34);
+        assertEquals(-1.0f, tapModelEffect, 1e-6f);
+        assertEquals(0.05f, persEffect, 1e-6f);
+        assertEquals(0.5f, maxRelGap, 1e-6f);
+        assertEquals(2, minPredLen);
+        assertEquals(30.0f, maxDist, 1e-6f);
+        assertFalse(disableMainBlacklist);
+        assertEquals(1000.0f, maxRelSwipeGap, 1e-4f);
+
+        // Empty dictionary file must fail fast without calling native open
+        File nativeDir = tempFolder.newFolder();
+        File dataDir = tempFolder.newFolder();
+        byte[] dummySo = "FAKE-SO".getBytes(StandardCharsets.UTF_8);
+        writeFile(new File(nativeDir, "libjni_ykeyboard3.so"), dummySo);
+        writeFile(new File(new File(new File(dataDir, "dicts"), "ru"), "main_ru"), new byte[0]);
+        YandexT9AssetCatalog.NativeLibEntry t9Lib = new YandexT9AssetCatalog.NativeLibEntry(
+                "lib/arm64-v8a/libjni_ykeyboard3.so", "libjni_ykeyboard3.so", dummySo.length, ""
+        );
+        Map<String, YandexT9AssetCatalog.LanguagePack> langs = new LinkedHashMap<>();
+        langs.put("ru", new YandexT9AssetCatalog.LanguagePack(
+                "ru",
+                new YandexT9AssetCatalog.AssetFileEntry("", "", 0L, 0L, "main_ru", true),
+                null
+        ));
+        YandexT9AssetCatalog emptySizeCatalog = new YandexT9AssetCatalog(
+                1,
+                new YandexT9AssetCatalog.ApkSource("v9", "", 0L, ""),
+                Collections.singletonList(t9Lib),
+                Collections.<YandexT9AssetCatalog.NativeLibEntry>emptyList(),
+                Collections.<String, YandexT9AssetCatalog.AssetFileEntry>emptyMap(),
+                langs
+        );
+        YandexT9AssetManager emptyAssets = new YandexT9AssetManager(nativeDir, dataDir, emptySizeCatalog);
+        FakeNativeOps emptyOps = new FakeNativeOps();
+        YandexT9Engine emptyEngine = new YandexT9Engine(emptyAssets, emptyOps, new DirectExecutorService());
+        assertFalse(emptyEngine.ensureLoadedForLocale("ru"));
+        assertEquals(0, emptyOps.openParamPayloads.size());
+
+        // Native handle=0 open failure must return false and record error in diagnostics
+        TestFixture zeroFixture = createFixture(true, false, false);
+        zeroFixture.ops.returnZeroDictHandle = true;
+        assertFalse(zeroFixture.engine.ensureLoadedForLocale("ru"));
+        String diagAfterZero = YandexT9Diagnostics.formatSummary();
+        assertTrue(diagAfterZero.contains("ru(handle=0 bytes=4"));
+        assertTrue(diagAfterZero.contains("lastErr=ru:"));
+    }
+
+    @Test
+    public void encodesOptionsArrayAndReversePrevWordsInfoWithTrailingBosSentinel() throws Exception {
+        TestFixture fixture = createFixture(true, false, false);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+
+        // 1) Tap query with capMode=2, autocorrectEnabled=false, 3 prevWords + startOfSentence=true
+        engine.querySuggestions(
+                "ru",
+                "ПРИВЕТ",
+                Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Arrays.asList("I", "want", "to"),
+                true,
+                "I want to ",
+                "org.telegram.messenger",
+                false,
+                2,
+                false
+        );
+
+        List<Integer> opts = new ArrayList<>();
+        List<String> prevWords = new ArrayList<>();
+        List<Boolean> prevBos = new ArrayList<>();
+        YandexProtoWire.Reader r = new YandexProtoWire.Reader(fakeOps.lastSuggestionsRequest);
+        while (r.hasRemaining()) {
+            int tag = r.readTag();
+            int field = YandexProtoWire.getFieldNumber(tag);
+            if (field == 6) {
+                YandexProtoWire.Reader sub = r.readSubmessage();
+                String word = "";
+                boolean bos = false;
+                while (sub.hasRemaining()) {
+                    int sTag = sub.readTag();
+                    int sField = YandexProtoWire.getFieldNumber(sTag);
+                    if (sField == 1) {
+                        word = sub.readString();
+                    } else if (sField == 2) {
+                        bos = sub.readBool();
+                    } else {
+                        sub.skipField(sTag);
+                    }
+                }
+                prevWords.add(word);
+                prevBos.add(bos);
+            } else if (field == 7) {
+                r.readPackedInt32(opts);
+            } else {
+                r.skipField(tag);
+            }
+        }
+
+        assertEquals(20, opts.size());
+        assertEquals(0, opts.get(0).intValue());
+        assertEquals(1, opts.get(1).intValue());
+        assertEquals(2, opts.get(4).intValue());
+        assertEquals(1, opts.get(5).intValue());
+        assertEquals(1, opts.get(8).intValue());
+        assertEquals(1, opts.get(9).intValue());
+        assertEquals(0, opts.get(11).intValue());
+
+        // Newest-first order + trailing ("", true) BOS sentinel
+        assertEquals(Arrays.asList("to", "want", "I", ""), prevWords);
+        assertEquals(Arrays.asList(false, false, false, true), prevBos);
+
+        // 2) Swipe query sets [0]=1, [1]=1, [4]=1, [5]=0, [8]=1, [9]=1, [11]=1
+        engine.querySuggestions(
+                "ru",
+                "",
+                Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(),
+                true,
+                "",
+                "org.telegram.messenger",
+                true,
+                1,
+                true
+        );
+        List<Integer> swipeOpts = new ArrayList<>();
+        List<String> emptyBosWords = new ArrayList<>();
+        List<Boolean> emptyBosFlags = new ArrayList<>();
+        YandexProtoWire.Reader sr = new YandexProtoWire.Reader(fakeOps.lastSuggestionsRequest);
+        while (sr.hasRemaining()) {
+            int tag = sr.readTag();
+            int field = YandexProtoWire.getFieldNumber(tag);
+            if (field == 6) {
+                YandexProtoWire.Reader sub = sr.readSubmessage();
+                String word = "";
+                boolean bos = false;
+                while (sub.hasRemaining()) {
+                    int sTag = sub.readTag();
+                    int sField = YandexProtoWire.getFieldNumber(sTag);
+                    if (sField == 1) {
+                        word = sub.readString();
+                    } else if (sField == 2) {
+                        bos = sub.readBool();
+                    } else {
+                        sub.skipField(sTag);
+                    }
+                }
+                emptyBosWords.add(word);
+                emptyBosFlags.add(bos);
+            } else if (field == 7) {
+                sr.readPackedInt32(swipeOpts);
+            } else {
+                sr.skipField(tag);
+            }
+        }
+        assertEquals(20, swipeOpts.size());
+        assertEquals(1, swipeOpts.get(0).intValue());
+        assertEquals(1, swipeOpts.get(1).intValue());
+        assertEquals(1, swipeOpts.get(4).intValue());
+        assertEquals(0, swipeOpts.get(5).intValue());
+        assertEquals(1, swipeOpts.get(8).intValue());
+        assertEquals(1, swipeOpts.get(9).intValue());
+        assertEquals(1, swipeOpts.get(11).intValue());
+        assertEquals(Collections.singletonList(""), emptyBosWords);
+        assertEquals(Collections.singletonList(true), emptyBosFlags);
+    }
+
+    @Test
+    public void runSelfTestExecutesAllCasesAndCleansUpTemporaryProximityHandles() throws Exception {
+        TestFixture fixture = createFixture(true, true, true);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        // Pre-populate a live proximity handle to verify runSelfTest does NOT release or clobber it
+        List<YandexT9ProtoModels.KeyRect> liveKeys = Collections.singletonList(
+                new YandexT9ProtoModels.KeyRect(0, 0, 100, 120, 'п', null));
+        engine.updateKeyboardLayout("ru", "live_ru", 1080, 600, 100, 120, liveKeys);
+        long liveHandle = fakeOps.createdProximityHandles.get(0);
+
+        fakeOps.nextSuggestionsResponse = YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
+                                "привет", 1, "main", null)),
+                        true, null, false
+                )
+        );
+
+        String report = engine.runSelfTest();
+        assertTrue(report.contains("Self-Test"));
+        assertTrue(report.contains("NativeLoad: OK"));
+        assertTrue(report.contains("1. RU typo (привкт): OK"));
+        assertTrue(report.contains("2. RU->EN cross-layout (руддщ): OK"));
+        assertTrue(report.contains("3. EN typo (helo): OK"));
+        assertTrue(report.contains("4. EN->RU cross-layout (ghbdtn): OK"));
+        assertTrue(report.contains("5. RU swipe (привет): OK"));
+        assertTrue(report.contains("привет"));
+        assertTrue(report.contains("ac=true"));
+
+        // Self-test created 2 temp proximity handles and released ONLY those 2, never the live handle
+        assertEquals(3, fakeOps.createdProximityHandles.size());
+        assertEquals(2, fakeOps.releasedProximityHandles.size());
+        assertFalse(fakeOps.releasedProximityHandles.contains(liveHandle));
+    }
+
+    @Test
+    public void neurocorrectUsesYuriPromptFormatEogStoppingAndTracksEogProbability() {
+        assertEquals(256, YandexNeurocorrectEngine.CONTEXT_SIZE);
+        assertTrue(YandexNeurocorrectEngine.ENABLE_KV_CACHE_QUANTIZATION);
+        assertEquals(3, YandexNeurocorrectEngine.THREAD_MODE);
+        assertEquals(2, YandexNeurocorrectEngine.THREADS_FIXED);
+        assertEquals(0.387f, YandexNeurocorrectEngine.MIN_TOKEN_PROB, 1e-6f);
+        assertEquals(0.929f, YandexNeurocorrectEngine.FORCE_PROB, 1e-6f);
+
+        assertEquals(
+                " fix [SEP] привет как дела [SEP]",
+                YandexNeurocorrectEngine.buildPrompt("  привет как дела  ", true)
+        );
+        assertEquals(
+                " la [SEP] привет как дела [SEP]",
+                YandexNeurocorrectEngine.buildPrompt("привет как дела", false)
+        );
+        assertFalse(YandexNeurocorrectEngine.buildPrompt("тест", true).contains("<|>"));
+
+        // 1) Normal EOG completion: EOG probability (0.72f) must be included in minProb
+        final List<String> capturedPrompts = new ArrayList<>();
+        final List<CompletionResult> passingSteps = Arrays.asList(
+                new CompletionResult("Привет, ", 0.95f),
+                new CompletionResult("как дела?", 0.91f),
+                new CompletionResult("", 0.72f) // EOG empty piece with lower prob
+        );
+        YandexNeurocorrectEngine.DecodeOutcome okOutcome = YandexNeurocorrectEngine.decodeWithOps(
+                "привет как дела",
+                true,
+                new FakeDecoderOps(capturedPrompts, passingSteps),
+                null
+        );
+        assertEquals(Collections.singletonList(" fix [SEP] привет как дела [SEP]"), capturedPrompts);
+        assertNotNull(okOutcome);
+        assertEquals("Привет, как дела?", okOutcome.corrected);
+        assertEquals(0.72f, okOutcome.minProb, 1e-6f);
+
+        // 2) Low EOG probability (< 0.387f) must reject the output even though piece is empty
+        final List<CompletionResult> lowEogSteps = Arrays.asList(
+                new CompletionResult("Привет, как дела?", 0.96f),
+                new CompletionResult("", 0.15f) // Low-confidence EOG must abort!
+        );
+        YandexNeurocorrectEngine.DecodeOutcome rejected = YandexNeurocorrectEngine.decodeWithOps(
+                "привет как дела",
+                true,
+                new FakeDecoderOps(new ArrayList<String>(), lowEogSteps),
+                null
+        );
+        assertNull(rejected);
+
+        // 3) Legacy "<|>" text must NOT act as a stop delimiter or truncate output
+        final List<CompletionResult> angleSteps = Arrays.asList(
+                new CompletionResult("тест <|> ", 0.95f),
+                new CompletionResult("конец!", 0.94f),
+                new CompletionResult("", 0.93f)
+        );
+        YandexNeurocorrectEngine.DecodeOutcome angleOutcome = YandexNeurocorrectEngine.decodeWithOps(
+                "тест конец",
+                true,
+                new FakeDecoderOps(new ArrayList<String>(), angleSteps),
+                null
+        );
+        assertNotNull(angleOutcome);
+        assertEquals("тест <|> конец!", angleOutcome.corrected);
+    }
+
+    @Test
+    public void diagnosticsFormatsSummaryWithZeroAndroidDepsAndResetsCleanly() {
+        YandexT9Diagnostics.resetForTests();
+        String initial = YandexT9Diagnostics.formatSummary();
+        assertTrue(initial.contains("Hooks: start=0 sel=0 finish=0 hide=0 touch=0 (hdr=0) consumed=0"));
+        assertTrue(initial.contains("Bypass: OK"));
+        assertTrue(initial.contains("LastError: none"));
+
+        YandexT9Diagnostics.recordStartInputView("org.telegram.messenger", 0x20001, true, true);
+        YandexT9Diagnostics.recordSelectionUpdated();
+        YandexT9Diagnostics.recordTouchSeen(true);
+        YandexT9Diagnostics.recordTouchSeen(false);
+        YandexT9Diagnostics.recordTouchConsumed();
+        YandexT9Diagnostics.recordBypass(YandexT9Diagnostics.BYPASS_DICT_OPEN_FAILED, "ru handle=0");
+        YandexT9Diagnostics.recordLayoutInspection(
+                "SoftKeyboardView", 1080, 720, 35, 32, "SoftKeyDef", "zz", "ru");
+        YandexT9Diagnostics.recordNativeLoad(true, "/data/user_de/0/native", "");
+        YandexT9Diagnostics.recordMultiAutocc(true, "");
+        YandexT9Diagnostics.recordDictOpen("ru", 101L, 123456L, "");
+        YandexT9Diagnostics.recordProximity("ru", 501L, 32);
+        YandexT9Diagnostics.recordSuggestions("ru", "привкт", 3, true, false);
+        YandexT9Diagnostics.recordFinishInputView();
+        YandexT9Diagnostics.recordWindowHidden();
+        YandexT9Diagnostics.recordError("dictOpen:ru", new IllegalStateException("bad header"));
+
+        String summary = YandexT9Diagnostics.formatSummary();
+        assertTrue(summary.contains("Hooks: start=1 sel=1 finish=1 hide=1 touch=2 (hdr=1) consumed=1"));
+        assertTrue(summary.contains("Bypass: DICT_OPEN_FAILED (ru handle=0)"));
+        assertTrue(summary.contains("Editor: pkg=org.telegram.messenger inputType=0x20001 eligible=true inputView=true"));
+        assertTrue(summary.contains("Layout: SoftKeyboardView 1080x720 softKeys=35 letters=32 src=SoftKeyDef subtype=zz -> ru"));
+        assertTrue(summary.contains("Native: loaded=true dir=/data/user_de/0/native"));
+        assertTrue(summary.contains("MultiAutocc: loaded=true"));
+        assertTrue(summary.contains("Dicts: ru(handle=101 bytes=123456)"));
+        assertTrue(summary.contains("Proximity: ru(handle=501 keys=32)"));
+        assertTrue(summary.contains("Suggest: queries=1 last=[ru swipe=false q=\"привкт\" count=3 ac=true]"));
+        assertTrue(summary.contains("LastError: count=1 stage=dictOpen:ru msg=IllegalStateException: bad header"));
+
+        YandexT9Diagnostics.resetForTests();
+        String afterReset = YandexT9Diagnostics.formatSummary();
+        assertTrue(afterReset.contains("Hooks: start=0"));
+        assertTrue(afterReset.contains("Dicts: none"));
+        assertTrue(afterReset.contains("LastError: none"));
+    }
+
     private TestFixture createFixture(boolean hasRu, boolean hasEn, boolean hasMultiAutocc)
             throws IOException {
         File nativeDir = tempFolder.newFolder();
@@ -291,6 +687,7 @@ public class YandexT9EngineSessionTest {
         long nextDictHandle = 100L;
         long nextProxHandle = 500L;
         final List<String> openedLanguages = new ArrayList<>();
+        final List<byte[]> openParamPayloads = new ArrayList<>();
         final List<Long> closedDictionaryHandles = new ArrayList<>();
         final List<Long> createdProximityHandles = new ArrayList<>();
         final List<Long> releasedProximityHandles = new ArrayList<>();
@@ -300,6 +697,7 @@ public class YandexT9EngineSessionTest {
         byte[] lastSuggestionsRequest;
         byte[] nextSuggestionsResponse = new byte[0];
         boolean throwOnSuggestions;
+        boolean returnZeroDictHandle;
 
         @Override
         public void loadLibrary(File nativeLibDir) {
@@ -313,6 +711,7 @@ public class YandexT9EngineSessionTest {
 
         @Override
         public byte[] openDictionary(byte[] openParams) {
+            openParamPayloads.add(openParams);
             String lang = "";
             YandexProtoWire.Reader r = new YandexProtoWire.Reader(openParams);
             while (r.hasRemaining()) {
@@ -324,6 +723,9 @@ public class YandexT9EngineSessionTest {
                 }
             }
             openedLanguages.add(lang);
+            if (returnZeroDictHandle) {
+                return YandexT9ProtoModels.encodeDictionaryNativeHandle(0L);
+            }
             long handle = nextDictHandle++;
             return YandexT9ProtoModels.encodeDictionaryNativeHandle(handle);
         }
@@ -404,6 +806,45 @@ public class YandexT9EngineSessionTest {
         @Override
         public void execute(Runnable command) {
             command.run();
+        }
+    }
+
+    private static final class FakeDecoderOps implements YandexNeurocorrectEngine.DecoderOps {
+        private final List<String> capturedPrompts;
+        private final List<CompletionResult> steps;
+        private int index;
+        private boolean done;
+
+        FakeDecoderOps(List<String> capturedPrompts, List<CompletionResult> steps) {
+            this.capturedPrompts = capturedPrompts;
+            this.steps = steps;
+        }
+
+        @Override
+        public int completionInit(String prompt, int maxLen) {
+            capturedPrompts.add(prompt);
+            index = 0;
+            done = steps.isEmpty();
+            return 8;
+        }
+
+        @Override
+        public CompletionResult completionLoop(int maxLen, NativeBridge.Companion.IntVar ncur) {
+            if (index >= steps.size()) {
+                done = true;
+                return null;
+            }
+            CompletionResult step = steps.get(index++);
+            ncur.inc();
+            if (index >= steps.size()) {
+                done = true;
+            }
+            return step;
+        }
+
+        @Override
+        public boolean isDone() {
+            return done;
         }
     }
 }

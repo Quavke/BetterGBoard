@@ -2,6 +2,9 @@ package dev.jason.gboardpatches.extension.yandext9.settings;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
+
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 
 /**
  * Device-protected-storage-aware preferences for Yandex T9 prediction.
@@ -9,6 +12,7 @@ import android.content.SharedPreferences;
  * <p>All reads and writes fail closed and never throw into the host Gboard process.
  */
 public final class YandexT9Settings {
+    private static final String TAG = "YandexT9Settings";
     public static final String PREF_FILE = "yandex_t9_prefs";
 
     private static final String KEY_ENABLED = "pref_yandex_t9_enabled";
@@ -83,7 +87,8 @@ public final class YandexT9Settings {
                 return defaultValue;
             }
             return prefs.getBoolean(key, defaultValue);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            logAndRecordError("settings.read:" + key, t);
             return defaultValue;
         }
     }
@@ -94,8 +99,8 @@ public final class YandexT9Settings {
             if (prefs != null) {
                 prefs.edit().putBoolean(key, value).apply();
             }
-        } catch (Throwable ignored) {
-            // Settings writes must never crash Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("settings.write:" + key, t);
         }
     }
 
@@ -113,14 +118,29 @@ public final class YandexT9Settings {
                 storageContext = base;
             }
             return storageContext.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
-        } catch (Throwable ignored) {
+        } catch (Throwable deError) {
+            safeLogWarn("DE SharedPreferences unavailable, falling back to CE", deError);
             try {
                 Context appContext = context.getApplicationContext();
                 Context fallback = appContext != null ? appContext : context;
                 return fallback.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE);
-            } catch (Throwable ignoredAgain) {
+            } catch (Throwable ceError) {
+                logAndRecordError("settings.prefs", ceError);
                 return null;
             }
+        }
+    }
+
+    private static void logAndRecordError(String stage, Throwable error) {
+        safeLogWarn(stage + " failed", error);
+        YandexT9Diagnostics.recordError(stage, error);
+    }
+
+    private static void safeLogWarn(String message, Throwable error) {
+        try {
+            Log.w(TAG, message, error);
+        } catch (Throwable ignored) {
+            // Pure-JVM test environments stub android.util.Log.
         }
     }
 }

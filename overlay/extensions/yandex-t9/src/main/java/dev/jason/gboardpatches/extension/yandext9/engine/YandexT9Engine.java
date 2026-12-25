@@ -17,6 +17,7 @@ import java.util.concurrent.ThreadFactory;
 
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexNativeLibraryLoader;
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetManager;
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.settings.YandexT9Settings;
 import ru.yandex.androidkeyboard.nativecode.Native;
 
@@ -30,7 +31,10 @@ import ru.yandex.androidkeyboard.nativecode.Native;
 public final class YandexT9Engine {
     private static final String TAG = "YandexT9Engine";
     private static final int MAX_POINTER_POINTS = 600;
-    private static final int DEFAULT_AUTOCORRECT_TYPE = 1;
+    private static final int DEFAULT_AUTOCORRECT_TYPE = 0;
+    private static final int SELFTEST_WIDTH = 1080;
+    private static final int SELFTEST_HEIGHT = 720;
+    private static final int SELFTEST_KEY_HEIGHT = 140;
 
     interface NativeOps {
         void loadLibrary(File nativeLibDir);
@@ -189,6 +193,7 @@ public final class YandexT9Engine {
     private final Object lock = new Object();
 
     private boolean nativeLoaded;
+    private String lastNativeLoadError = "";
     private boolean multiAutoccInitialized;
     private final Map<String, OpenedDictionary> openedDictionaries = new LinkedHashMap<>();
     private final Map<String, CachedProximity> proximityCache = new LinkedHashMap<>();
@@ -280,6 +285,7 @@ public final class YandexT9Engine {
             }
         } catch (Throwable t) {
             safeLogWarn("ensureLoadedForLocale failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("ensureLoadedForLocale:" + locale, t);
             return false;
         }
     }
@@ -335,12 +341,16 @@ public final class YandexT9Engine {
                 );
                 byte[] resp = nativeOps.createProximityInfo(descPayload);
                 long newHandle = YandexT9ProtoModels.decodeProximityInfo(resp);
+                YandexT9Diagnostics.recordProximity(lang, newHandle, keys.size());
                 if (newHandle != 0L) {
                     proximityCache.put(lang, new CachedProximity(newKey, newHandle));
+                } else {
+                    safeLogWarn("createProximityInfo returned handle=0 for " + lang);
                 }
             }
         } catch (Throwable t) {
             safeLogWarn("updateKeyboardLayout failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("updateKeyboardLayout:" + locale, t);
         }
     }
 
@@ -354,61 +364,274 @@ public final class YandexT9Engine {
             String packageName,
             boolean isSwipe
     ) {
+        return querySuggestions(
+                locale,
+                typedInput,
+                points,
+                prevWords,
+                startOfSentence,
+                fullContext,
+                packageName,
+                isSwipe,
+                YandexT9ProtoModels.CAP_MODE_LOWER,
+                isAutocorrectEnabledDefault()
+        );
+    }
+
+    public YandexT9ProtoModels.SuggestionsResult querySuggestions(
+            String locale,
+            String typedInput,
+            List<YandexT9ProtoModels.TouchPoint> points,
+            List<String> prevWords,
+            boolean startOfSentence,
+            String fullContext,
+            String packageName,
+            boolean isSwipe,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
         try {
             String lang = normalizeLocale(locale);
             if (lang == null || !ensureLoadedForLocale(lang)) {
                 return YandexT9ProtoModels.SuggestionsResult.empty();
             }
             synchronized (lock) {
-                OpenedDictionary primary = openedDictionaries.get(lang);
-                if (primary == null || primary.handle == 0L) {
-                    return YandexT9ProtoModels.SuggestionsResult.empty();
-                }
-
-                List<YandexT9ProtoModels.DictionarySession> sessions = new ArrayList<>(2);
-                sessions.add(new YandexT9ProtoModels.DictionarySession(
-                        primary.handle,
-                        YandexT9ProtoModels.DT_MAIN
-                ));
-
-                String companion = companionBilingualLocale(lang);
-                if (companion != null
-                        && multiAutoccInitialized
-                        && isMultiAutoccEnabled()
-                        && assetManager.isLanguageDownloaded(companion)) {
-                    openDictionaryIfNeededLocked(companion);
-                    OpenedDictionary secondary = openedDictionaries.get(companion);
-                    if (secondary != null && secondary.handle != 0L) {
-                        sessions.add(new YandexT9ProtoModels.DictionarySession(
-                                secondary.handle,
-                                YandexT9ProtoModels.DT_MAIN
-                        ));
-                    }
-                }
-
                 CachedProximity proximity = proximityCache.get(lang);
                 long proximityHandle = proximity != null ? proximity.handle : 0L;
-
-                YandexT9ProtoModels.GetSuggestionsRequest request =
-                        new YandexT9ProtoModels.GetSuggestionsRequest();
-                request.dictionarySessions = sessions;
-                request.locale = lang;
-                request.proximityInfoHandle = proximityHandle;
-                request.points = boundPoints(points);
-                request.input = isSwipe ? "" : (typedInput != null ? typedInput : "");
-                request.prevWordsInfo = buildPrevWordsInfo(prevWords, startOfSentence);
-                request.packageName = packageName != null ? packageName : "";
-                request.isUrgent = true;
-                request.fullContext = fullContext != null ? fullContext : "";
-
-                byte[] reqBytes = YandexT9ProtoModels.encodeGetSuggestionsRequest(request);
-                byte[] respBytes = nativeOps.getSuggestions(reqBytes);
-                return YandexT9ProtoModels.decodeGetSuggestionsResult(respBytes);
+                return querySuggestionsWithProximityLocked(
+                        lang,
+                        proximityHandle,
+                        typedInput,
+                        points,
+                        prevWords,
+                        startOfSentence,
+                        fullContext,
+                        packageName,
+                        isSwipe,
+                        capitalizationMode,
+                        autocorrectEnabled
+                );
             }
         } catch (Throwable t) {
             safeLogWarn("querySuggestions failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("querySuggestions:" + locale, t);
             return YandexT9ProtoModels.SuggestionsResult.empty();
         }
+    }
+
+    private YandexT9ProtoModels.SuggestionsResult querySuggestionsWithProximityLocked(
+            String lang,
+            long proximityHandle,
+            String typedInput,
+            List<YandexT9ProtoModels.TouchPoint> points,
+            List<String> prevWords,
+            boolean startOfSentence,
+            String fullContext,
+            String packageName,
+            boolean isSwipe,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
+        OpenedDictionary primary = openedDictionaries.get(lang);
+        if (primary == null || primary.handle == 0L) {
+            return YandexT9ProtoModels.SuggestionsResult.empty();
+        }
+
+        List<YandexT9ProtoModels.DictionarySession> sessions = new ArrayList<>(2);
+        sessions.add(new YandexT9ProtoModels.DictionarySession(
+                primary.handle,
+                YandexT9ProtoModels.DT_MAIN
+        ));
+
+        String companion = companionBilingualLocale(lang);
+        if (companion != null
+                && multiAutoccInitialized
+                && isMultiAutoccEnabled()
+                && assetManager.isLanguageDownloaded(companion)) {
+            openDictionaryIfNeededLocked(companion);
+            OpenedDictionary secondary = openedDictionaries.get(companion);
+            if (secondary != null && secondary.handle != 0L) {
+                sessions.add(new YandexT9ProtoModels.DictionarySession(
+                        secondary.handle,
+                        YandexT9ProtoModels.DT_MAIN
+                ));
+            }
+        }
+
+        YandexT9ProtoModels.GetSuggestionsRequest request =
+                new YandexT9ProtoModels.GetSuggestionsRequest();
+        request.dictionarySessions = sessions;
+        request.locale = lang;
+        request.proximityInfoHandle = proximityHandle;
+        request.points = boundPoints(points);
+        request.input = isSwipe ? "" : (typedInput != null ? typedInput : "");
+        request.prevWordsInfo = buildPrevWordsInfo(prevWords, startOfSentence);
+        request.optionsArray = YandexT9ProtoModels.buildOptionsArray(
+                isSwipe,
+                capitalizationMode,
+                autocorrectEnabled
+        );
+        request.packageName = packageName != null ? packageName : "";
+        request.isUrgent = true;
+        request.fullContext = fullContext != null ? fullContext : "";
+
+        byte[] reqBytes = YandexT9ProtoModels.encodeGetSuggestionsRequest(request);
+        byte[] respBytes = nativeOps.getSuggestions(reqBytes);
+        YandexT9ProtoModels.SuggestionsResult result =
+                YandexT9ProtoModels.decodeGetSuggestionsResult(respBytes);
+        YandexT9Diagnostics.recordSuggestions(
+                lang,
+                isSwipe ? "<swipe>" : request.input,
+                result.suggestions.size(),
+                result.willAutocorrect,
+                isSwipe
+        );
+        return result;
+    }
+
+    /**
+     * Runs a synchronous diagnostic self-test of native library loading, dictionary opening,
+     * synthetic 1080x720 Russian/English proximity grids, autocorrect, bilingual cross-layout
+     * detection, and swipe prediction. Must be called from a background thread.
+     */
+    public String runSelfTest() {
+        StringBuilder report = new StringBuilder(512);
+        report.append("=== Yandex T9 Self-Test ===\n");
+        try {
+            if (assetManager == null) {
+                report.append("FAIL: AssetManager unavailable\n");
+                return report.toString();
+            }
+            File nativeDir = assetManager.getNativeLibDir();
+            boolean coreReady = assetManager.isCoreEngineReady();
+            List<String> downloaded = new ArrayList<>(assetManager.getDownloadedLanguages());
+            Collections.sort(downloaded);
+            boolean hasRu = assetManager.isLanguageDownloaded("ru");
+            boolean hasEn = assetManager.isLanguageDownloaded("en");
+            boolean hasMulti = assetManager.isMultiAutoccDownloaded();
+
+            report.append("NativeDir: ").append(nativeDir != null ? nativeDir.getAbsolutePath() : "null").append('\n');
+            report.append("CoreReady: ").append(coreReady)
+                    .append(" | Downloaded: ").append(downloaded)
+                    .append(" | MultiAutoccAsset: ").append(hasMulti).append('\n');
+
+            boolean loaded;
+            boolean multiInit;
+            String nativeLoadErr = "";
+            synchronized (lock) {
+                loaded = ensureNativeLoadedLocked();
+                if (!loaded) {
+                    nativeLoadErr = lastNativeLoadError;
+                } else {
+                    ensureMultiAutoccInitializedLocked();
+                }
+                multiInit = multiAutoccInitialized;
+            }
+            report.append("NativeLoad: ").append(loaded ? "OK" : "FAIL");
+            if (!loaded && !nativeLoadErr.isEmpty()) {
+                report.append(" (").append(nativeLoadErr).append(')');
+            }
+            report.append(" | MultiAutoccInit: ").append(multiInit)
+                    .append(" (enabled=").append(isMultiAutoccEnabled()).append(")\n");
+            if (!loaded) {
+                return report.toString();
+            }
+
+            List<YandexT9ProtoModels.KeyRect> ruKeys = buildSyntheticRussianKeys();
+            List<YandexT9ProtoModels.KeyRect> enKeys = buildSyntheticEnglishKeys();
+            long ruProx = 0L;
+            long enProx = 0L;
+            try {
+                boolean ruReady = hasRu && ensureLoadedForLocale("ru");
+                boolean enReady = hasEn && ensureLoadedForLocale("en");
+                report.append("DictOpen: ru=").append(hasRu ? (ruReady ? "OK" : "FAIL") : "SKIP")
+                        .append(" en=").append(hasEn ? (enReady ? "OK" : "FAIL") : "SKIP")
+                        .append('\n');
+
+                if (ruReady) {
+                    ruProx = createTemporaryProximity("ru", "selftest_ru_1080x720", 90, ruKeys);
+                    report.append("Proximity(ru): handle=").append(ruProx)
+                            .append(" keys=").append(ruKeys.size()).append('\n');
+                }
+                if (enReady) {
+                    enProx = createTemporaryProximity("en", "selftest_en_1080x720", 108, enKeys);
+                    report.append("Proximity(en): handle=").append(enProx)
+                            .append(" keys=").append(enKeys.size()).append('\n');
+                }
+
+                runSelfTestCase(
+                        report,
+                        "1. RU typo (привкт)",
+                        hasRu && ruReady,
+                        hasRu ? "ru dict open failed" : "ru not downloaded",
+                        "ru",
+                        ruProx,
+                        "привкт",
+                        buildTapPoints(ruKeys, "привкт"),
+                        false
+                );
+                runSelfTestCase(
+                        report,
+                        "2. RU->EN cross-layout (руддщ)",
+                        hasRu && hasEn && ruReady && enReady,
+                        (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
+                        "ru",
+                        ruProx,
+                        "руддщ",
+                        buildTapPoints(ruKeys, "руддщ"),
+                        false
+                );
+                runSelfTestCase(
+                        report,
+                        "3. EN typo (helo)",
+                        hasEn && enReady,
+                        hasEn ? "en dict open failed" : "en not downloaded",
+                        "en",
+                        enProx,
+                        "helo",
+                        buildTapPoints(enKeys, "helo"),
+                        false
+                );
+                runSelfTestCase(
+                        report,
+                        "4. EN->RU cross-layout (ghbdtn)",
+                        hasRu && hasEn && ruReady && enReady,
+                        (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
+                        "en",
+                        enProx,
+                        "ghbdtn",
+                        buildTapPoints(enKeys, "ghbdtn"),
+                        false
+                );
+                runSelfTestCase(
+                        report,
+                        "5. RU swipe (привет)",
+                        hasRu && ruReady,
+                        hasRu ? "ru dict open failed" : "ru not downloaded",
+                        "ru",
+                        ruProx,
+                        "",
+                        buildSwipePoints(ruKeys, "привет"),
+                        true
+                );
+            } finally {
+                if (ruProx != 0L || enProx != 0L) {
+                    synchronized (lock) {
+                        if (ruProx != 0L) {
+                            releaseProximityHandleQuietly(ruProx);
+                        }
+                        if (enProx != 0L) {
+                            releaseProximityHandleQuietly(enProx);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            safeLogWarn("runSelfTest failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("selfTest", t);
+            report.append("EXCEPTION: ").append(formatThrowable(t)).append('\n');
+        }
+        return report.toString();
     }
 
     public void recordAcceptedWord(
@@ -447,6 +670,7 @@ public final class YandexT9Engine {
             }
         } catch (Throwable t) {
             safeLogWarn("recordAcceptedWord failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("recordAcceptedWord:" + locale, t);
         }
     }
 
@@ -471,6 +695,7 @@ public final class YandexT9Engine {
             });
         } catch (Throwable t) {
             safeLogWarn("savePersonalDictionariesAsync failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("savePersonalDictionariesAsync", t);
         }
     }
 
@@ -494,8 +719,9 @@ public final class YandexT9Engine {
                         try {
                             nativeOps.closeDictionary(
                                     YandexT9ProtoModels.encodeDictionaryNativeHandle(dict.handle));
-                        } catch (Throwable ignored) {
-                            // Ignore native close failure during teardown.
+                        } catch (Throwable t) {
+                            safeLogWarn("closeDictionary during release failed: " + t.getMessage());
+                            YandexT9Diagnostics.recordError("closeDictionary", t);
                         }
                     }
                 }
@@ -503,6 +729,7 @@ public final class YandexT9Engine {
             }
         } catch (Throwable t) {
             safeLogWarn("release failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("release", t);
         }
     }
 
@@ -514,14 +741,33 @@ public final class YandexT9Engine {
         if (nativeLoaded) {
             return true;
         }
+        File nativeDir = assetManager.getNativeLibDir();
+        String dirPath = nativeDir != null ? nativeDir.getAbsolutePath() : "null";
         try {
-            nativeOps.loadLibrary(assetManager.getNativeLibDir());
+            nativeOps.loadLibrary(nativeDir);
             nativeLoaded = true;
+            lastNativeLoadError = "";
+            YandexT9Diagnostics.recordNativeLoad(true, dirPath, "");
             return true;
         } catch (Throwable t) {
-            safeLogWarn("Failed to load Yandex T9 native library: " + t.getMessage());
+            String detail = formatNativeLoadError(nativeDir, t);
+            lastNativeLoadError = detail;
+            safeLogWarn("Failed to load Yandex T9 native library: " + detail);
+            YandexT9Diagnostics.recordNativeLoad(false, dirPath, detail);
+            YandexT9Diagnostics.recordError("nativeLoad", t);
             return false;
         }
+    }
+
+    private static String formatNativeLoadError(File nativeDir, Throwable t) {
+        String base = formatThrowable(t);
+        if (nativeDir == null) {
+            return base;
+        }
+        File lib = new File(nativeDir, "libjni_ykeyboard3.so");
+        return base + " [libjni_ykeyboard3.so exists=" + lib.isFile()
+                + " len=" + (lib.isFile() ? lib.length() : 0L)
+                + " canWrite=" + lib.canWrite() + "]";
     }
 
     private void ensureMultiAutoccInitializedLocked() {
@@ -530,6 +776,7 @@ public final class YandexT9Engine {
         }
         File multiAutoccFile = assetManager.getMultiAutoccFile();
         if (multiAutoccFile == null || !multiAutoccFile.isFile()) {
+            YandexT9Diagnostics.recordMultiAutocc(false, "missing multi_autocc file");
             return;
         }
         try {
@@ -537,8 +784,11 @@ public final class YandexT9Engine {
                     multiAutoccFile.getAbsolutePath());
             nativeOps.multiAutoccInit(payload);
             multiAutoccInitialized = true;
+            YandexT9Diagnostics.recordMultiAutocc(true, "");
         } catch (Throwable t) {
             safeLogWarn("MultiAutocc init failed: " + t.getMessage());
+            YandexT9Diagnostics.recordMultiAutocc(false, formatThrowable(t));
+            YandexT9Diagnostics.recordError("multiAutocc", t);
         }
     }
 
@@ -549,6 +799,21 @@ public final class YandexT9Engine {
         }
         File mainFile = assetManager.getMainDictFile(lang);
         if (mainFile == null || !mainFile.isFile()) {
+            String err = "missing main dict file: "
+                    + (mainFile != null ? mainFile.getAbsolutePath() : "null");
+            safeLogWarn("openDictionary failed for " + lang + ": " + err);
+            YandexT9Diagnostics.recordDictOpen(lang, 0L, 0L, err);
+            return false;
+        }
+        long dictBytes = mainFile.length();
+        if (dictBytes <= 0L) {
+            String err = "empty main dict file: " + mainFile.getAbsolutePath();
+            safeLogWarn("openDictionary failed for " + lang + ": " + err);
+            YandexT9Diagnostics.recordDictOpen(lang, 0L, dictBytes, err);
+            YandexT9Diagnostics.recordError(
+                    "dictOpen:" + lang,
+                    new IllegalStateException(err)
+            );
             return false;
         }
         File personalFile = assetManager.getPersonalDictFile(lang);
@@ -563,31 +828,53 @@ public final class YandexT9Engine {
         YandexT9ProtoModels.DictionaryOpenParams openParams =
                 new YandexT9ProtoModels.DictionaryOpenParams();
         openParams.sourceDir = mainFile.getAbsolutePath();
-        openParams.isUpdatable = true;
+        openParams.dictOffset = 0L;
+        openParams.dictSize = dictBytes;
+        openParams.isUpdatable = false;
         if (personalFile != null) {
             openParams.personalDictFilename = personalFile.getAbsolutePath();
         }
         openParams.autocorrectType = DEFAULT_AUTOCORRECT_TYPE;
         openParams.enablePersonalization = true;
         openParams.language = lang;
+        openParams.tapModelEffect =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_TAP_MODEL_EFFECT;
+        openParams.personalizationEffect =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_PERSONALIZATION_EFFECT;
+        openParams.maxRelativeScoreGap =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_MAX_RELATIVE_SCORE_GAP;
+        openParams.minPredictionLength =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_MIN_PREDICTION_LENGTH;
+        openParams.maxDistance =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_MAX_DISTANCE;
         openParams.enableGeometricFeatures = true;
+        openParams.disableMainBlacklist = false;
         if (blacklistFile != null && blacklistFile.isFile()) {
             openParams.additionalBlacklistPath = blacklistFile.getAbsolutePath();
         }
         openParams.enableAdditionalForms = true;
-        openParams.tapModelPredictFlags = YandexT9ProtoModels.TPF_PREDICT_BOTH;
+        openParams.maxRelativeSwipeScoreGap =
+                YandexT9ProtoModels.DictionaryOpenParams.DEFAULT_MAX_RELATIVE_SWIPE_SCORE_GAP;
+        openParams.tapModelPredictFlags = YandexT9ProtoModels.TPF_DISABLE;
 
         try {
             byte[] req = YandexT9ProtoModels.encodeDictionaryOpenParams(openParams);
             byte[] resp = nativeOps.openDictionary(req);
             long handle = YandexT9ProtoModels.decodeDictionaryNativeHandle(resp);
             if (handle == 0L) {
+                String err = "native open returned handle=0 (respBytes="
+                        + (resp != null ? resp.length : -1) + ")";
+                safeLogWarn("openDictionary failed for " + lang + ": " + err);
+                YandexT9Diagnostics.recordDictOpen(lang, 0L, dictBytes, err);
                 return false;
             }
             openedDictionaries.put(lang, new OpenedDictionary(lang, handle, personalFile));
+            YandexT9Diagnostics.recordDictOpen(lang, handle, dictBytes, "");
             return true;
         } catch (Throwable t) {
             safeLogWarn("openDictionary failed for " + lang + ": " + t.getMessage());
+            YandexT9Diagnostics.recordDictOpen(lang, 0L, dictBytes, formatThrowable(t));
+            YandexT9Diagnostics.recordError("dictOpen:" + lang, t);
             return false;
         }
     }
@@ -620,6 +907,7 @@ public final class YandexT9Engine {
             }
         } catch (Throwable t) {
             safeLogWarn("savePersonalDictionary failed for " + dict.locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("savePersonalDictionary:" + dict.locale, t);
         }
     }
 
@@ -629,8 +917,9 @@ public final class YandexT9Engine {
             try {
                 nativeOps.closeDictionary(
                         YandexT9ProtoModels.encodeDictionaryNativeHandle(removed.handle));
-            } catch (Throwable ignored) {
-                // Best-effort close.
+            } catch (Throwable t) {
+                safeLogWarn("closeDictionary failed for " + lang + ": " + t.getMessage());
+                YandexT9Diagnostics.recordError("closeDictionary:" + lang, t);
             }
         }
     }
@@ -638,8 +927,9 @@ public final class YandexT9Engine {
     private void releaseProximityHandleQuietly(long handle) {
         try {
             nativeOps.releaseProximityInfo(YandexT9ProtoModels.encodeProximityInfo(handle));
-        } catch (Throwable ignored) {
-            // Best-effort cleanup.
+        } catch (Throwable t) {
+            safeLogWarn("releaseProximityInfo failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("releaseProximityInfo", t);
         }
     }
 
@@ -648,6 +938,13 @@ public final class YandexT9Engine {
             return true;
         }
         return YandexT9Settings.isMultiAutoccEnabled(appContext);
+    }
+
+    private boolean isAutocorrectEnabledDefault() {
+        if (appContext == null) {
+            return true;
+        }
+        return YandexT9Settings.isAutocorrectEnabled(appContext);
     }
 
     private String normalizeLocale(String locale) {
@@ -698,26 +995,226 @@ public final class YandexT9Engine {
         return sampled;
     }
 
-    private static List<YandexT9ProtoModels.WordInfo> buildPrevWordsInfo(
+    static List<YandexT9ProtoModels.WordInfo> buildPrevWordsInfo(
             List<String> prevWords,
             boolean startOfSentence
     ) {
         List<YandexT9ProtoModels.WordInfo> list = new ArrayList<>();
         if (prevWords != null) {
-            for (int i = 0; i < prevWords.size(); i++) {
+            for (int i = prevWords.size() - 1; i >= 0; i--) {
                 String word = prevWords.get(i);
                 if (word != null && !word.isEmpty()) {
-                    list.add(new YandexT9ProtoModels.WordInfo(
-                            word,
-                            startOfSentence && list.isEmpty()
-                    ));
+                    list.add(new YandexT9ProtoModels.WordInfo(word, false));
                 }
             }
         }
-        if (list.isEmpty() && startOfSentence) {
+        if (startOfSentence) {
             list.add(new YandexT9ProtoModels.WordInfo("", true));
         }
         return list;
+    }
+
+    private long createTemporaryProximity(
+            String lang,
+            String layoutId,
+            int keyWidth,
+            List<YandexT9ProtoModels.KeyRect> keys
+    ) {
+        synchronized (lock) {
+            byte[] desc = YandexT9ProtoModels.encodeKeyboardDescription(
+                    lang,
+                    SELFTEST_WIDTH,
+                    SELFTEST_HEIGHT,
+                    keyWidth,
+                    SELFTEST_KEY_HEIGHT,
+                    keys,
+                    layoutId
+            );
+            byte[] resp = nativeOps.createProximityInfo(desc);
+            long handle = YandexT9ProtoModels.decodeProximityInfo(resp);
+            YandexT9Diagnostics.recordProximity(lang, handle, keys.size());
+            return handle;
+        }
+    }
+
+    private void runSelfTestCase(
+            StringBuilder report,
+            String label,
+            boolean ready,
+            String skipReason,
+            String locale,
+            long proximityHandle,
+            String typedInput,
+            List<YandexT9ProtoModels.TouchPoint> points,
+            boolean isSwipe
+    ) {
+        report.append(label).append(": ");
+        if (!ready) {
+            report.append("SKIP (").append(skipReason).append(")\n");
+            return;
+        }
+        if (proximityHandle == 0L) {
+            report.append("FAIL (proximity handle=0)\n");
+            return;
+        }
+        long startNs = System.nanoTime();
+        try {
+            YandexT9ProtoModels.SuggestionsResult res;
+            synchronized (lock) {
+                res = querySuggestionsWithProximityLocked(
+                        locale,
+                        proximityHandle,
+                        typedInput,
+                        points,
+                        Collections.<String>emptyList(),
+                        true,
+                        "",
+                        "selftest",
+                        isSwipe,
+                        YandexT9ProtoModels.CAP_MODE_LOWER,
+                        true
+                );
+            }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            if (res.suggestions.isEmpty()) {
+                report.append("EMPTY (").append(elapsedMs).append("ms) ac=")
+                        .append(res.willAutocorrect).append('\n');
+                return;
+            }
+            report.append("OK (").append(elapsedMs).append("ms) ac=")
+                    .append(res.willAutocorrect).append(" -> [");
+            int limit = Math.min(5, res.suggestions.size());
+            for (int i = 0; i < limit; i++) {
+                if (i > 0) {
+                    report.append(", ");
+                }
+                report.append(res.suggestions.get(i).text);
+            }
+            report.append("]\n");
+        } catch (Throwable t) {
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            YandexT9Diagnostics.recordError("selfTest:" + label, t);
+            report.append("FAIL (").append(elapsedMs).append("ms) ")
+                    .append(formatThrowable(t)).append('\n');
+        }
+    }
+
+    static List<YandexT9ProtoModels.KeyRect> buildSyntheticRussianKeys() {
+        List<YandexT9ProtoModels.KeyRect> keys = new ArrayList<>(32);
+        addSyntheticRow(keys, "йцукенгшщзхъ", 0, 60, 90, SELFTEST_KEY_HEIGHT);
+        addSyntheticRow(keys, "фывапролджэ", 45, 220, 90, SELFTEST_KEY_HEIGHT);
+        addSyntheticRow(keys, "ячсмитьбю", 135, 380, 90, SELFTEST_KEY_HEIGHT);
+        return keys;
+    }
+
+    static List<YandexT9ProtoModels.KeyRect> buildSyntheticEnglishKeys() {
+        List<YandexT9ProtoModels.KeyRect> keys = new ArrayList<>(26);
+        addSyntheticRow(keys, "qwertyuiop", 0, 60, 108, SELFTEST_KEY_HEIGHT);
+        addSyntheticRow(keys, "asdfghjkl", 54, 220, 108, SELFTEST_KEY_HEIGHT);
+        addSyntheticRow(keys, "zxcvbnm", 162, 380, 108, SELFTEST_KEY_HEIGHT);
+        return keys;
+    }
+
+    private static void addSyntheticRow(
+            List<YandexT9ProtoModels.KeyRect> out,
+            String rowChars,
+            int startX,
+            int y,
+            int keyWidth,
+            int keyHeight
+    ) {
+        for (int i = 0; i < rowChars.length(); i++) {
+            char ch = rowChars.charAt(i);
+            int[] moreKeys = (ch == 'е') ? new int[]{'ё'} : null;
+            out.add(new YandexT9ProtoModels.KeyRect(
+                    startX + (i * keyWidth),
+                    y,
+                    keyWidth,
+                    keyHeight,
+                    ch,
+                    moreKeys
+            ));
+        }
+    }
+
+    private static YandexT9ProtoModels.KeyRect findKey(
+            List<YandexT9ProtoModels.KeyRect> keys,
+            char ch
+    ) {
+        char lower = Character.toLowerCase(ch);
+        for (int i = 0; i < keys.size(); i++) {
+            YandexT9ProtoModels.KeyRect key = keys.get(i);
+            if (key.charCode == lower) {
+                return key;
+            }
+        }
+        return null;
+    }
+
+    private static List<YandexT9ProtoModels.TouchPoint> buildTapPoints(
+            List<YandexT9ProtoModels.KeyRect> keys,
+            String word
+    ) {
+        List<YandexT9ProtoModels.TouchPoint> points = new ArrayList<>(word.length());
+        for (int i = 0; i < word.length(); i++) {
+            YandexT9ProtoModels.KeyRect key = findKey(keys, word.charAt(i));
+            if (key != null) {
+                points.add(new YandexT9ProtoModels.TouchPoint(
+                        key.x + (key.width / 2),
+                        key.y + (key.height / 2),
+                        i * 80,
+                        0
+                ));
+            }
+        }
+        return points;
+    }
+
+    private static List<YandexT9ProtoModels.TouchPoint> buildSwipePoints(
+            List<YandexT9ProtoModels.KeyRect> keys,
+            String word
+    ) {
+        List<YandexT9ProtoModels.KeyRect> path = new ArrayList<>(word.length());
+        for (int i = 0; i < word.length(); i++) {
+            YandexT9ProtoModels.KeyRect key = findKey(keys, word.charAt(i));
+            if (key != null) {
+                path.add(key);
+            }
+        }
+        List<YandexT9ProtoModels.TouchPoint> points = new ArrayList<>();
+        if (path.isEmpty()) {
+            return points;
+        }
+        int timestampMs = 0;
+        int stepsPerSegment = 6;
+        for (int i = 0; i < path.size(); i++) {
+            YandexT9ProtoModels.KeyRect cur = path.get(i);
+            int cx = cur.x + (cur.width / 2);
+            int cy = cur.y + (cur.height / 2);
+            if (i == 0) {
+                points.add(new YandexT9ProtoModels.TouchPoint(cx, cy, timestampMs, 0));
+                continue;
+            }
+            YandexT9ProtoModels.KeyRect prev = path.get(i - 1);
+            int px = prev.x + (prev.width / 2);
+            int py = prev.y + (prev.height / 2);
+            for (int step = 1; step <= stepsPerSegment; step++) {
+                timestampMs += 15;
+                int ix = px + ((cx - px) * step) / stepsPerSegment;
+                int iy = py + ((cy - py) * step) / stepsPerSegment;
+                points.add(new YandexT9ProtoModels.TouchPoint(ix, iy, timestampMs, 0));
+            }
+        }
+        return points;
+    }
+
+    private static String formatThrowable(Throwable t) {
+        if (t == null) {
+            return "null";
+        }
+        String msg = t.getMessage();
+        return t.getClass().getSimpleName()
+                + (msg != null && !msg.isEmpty() ? ": " + msg : "");
     }
 
     private static int computeKeysHash(List<YandexT9ProtoModels.KeyRect> keys) {

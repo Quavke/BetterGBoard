@@ -24,6 +24,12 @@ public final class YandexT9ProtoModels {
     public static final int TPF_PREDICT_KEYS = 2;
     public static final int TPF_PREDICT_BOTH = 3;
 
+    // TGetSuggestionsRequest.OptionsArray (EOption::MAX_SIZE = 20)
+    public static final int OPTIONS_ARRAY_SIZE = 20;
+    public static final int CAP_MODE_LOWER = 0;
+    public static final int CAP_MODE_FIRST_UPPER = 1;
+    public static final int CAP_MODE_ALL_CAPS = 2;
+
     // TSuggestEvent.EType
     public static final int SUGGEST_EVENT_AUTOCORRECTED = 0;
     public static final int SUGGEST_EVENT_AUTOCORRECT_CANCELLED = 1;
@@ -142,6 +148,13 @@ public final class YandexT9ProtoModels {
     // -------------------------------------------------------------------------
 
     public static final class DictionaryOpenParams {
+        public static final float DEFAULT_TAP_MODEL_EFFECT = -1.0f;
+        public static final float DEFAULT_PERSONALIZATION_EFFECT = 0.05f;
+        public static final float DEFAULT_MAX_RELATIVE_SCORE_GAP = 0.5f;
+        public static final int DEFAULT_MIN_PREDICTION_LENGTH = 2;
+        public static final float DEFAULT_MAX_DISTANCE = 30.0f;
+        public static final float DEFAULT_MAX_RELATIVE_SWIPE_SCORE_GAP = 1000.0f;
+
         public String sourceDir;
         public long dictOffset;
         public long dictSize;
@@ -150,12 +163,16 @@ public final class YandexT9ProtoModels {
         public int autocorrectType;
         public boolean enablePersonalization;
         public String language;
-        public float tapModelEffect;
+        public float tapModelEffect = DEFAULT_TAP_MODEL_EFFECT;
         public float personalizationEffect;
+        public float maxRelativeScoreGap;
+        public int minPredictionLength;
+        public float maxDistance;
         public boolean enableGeometricFeatures;
         public boolean disableMainBlacklist;
         public String additionalBlacklistPath;
         public boolean enableAdditionalForms;
+        public float maxRelativeSwipeScoreGap;
         public int tapModelPredictFlags;
     }
 
@@ -257,6 +274,15 @@ public final class YandexT9ProtoModels {
         if (params.personalizationEffect != 0f) {
             w.writeFloat(11, params.personalizationEffect);
         }
+        if (params.maxRelativeScoreGap != 0f) {
+            w.writeFloat(14, params.maxRelativeScoreGap);
+        }
+        if (params.minPredictionLength != 0) {
+            w.writeUInt32(15, params.minPredictionLength);
+        }
+        if (params.maxDistance != 0f) {
+            w.writeFloat(16, params.maxDistance);
+        }
         if (params.enableGeometricFeatures) {
             w.writeBool(17, true);
         }
@@ -269,10 +295,48 @@ public final class YandexT9ProtoModels {
         if (params.enableAdditionalForms) {
             w.writeBool(29, true);
         }
+        if (params.maxRelativeSwipeScoreGap != 0f) {
+            w.writeFloat(31, params.maxRelativeSwipeScoreGap);
+        }
         if (params.tapModelPredictFlags != 0) {
             w.writeUInt32(34, params.tapModelPredictFlags);
         }
         return w.toByteArray();
+    }
+
+    public static int clampCapitalizationMode(int capitalizationMode) {
+        if (capitalizationMode <= CAP_MODE_LOWER) {
+            return CAP_MODE_LOWER;
+        }
+        if (capitalizationMode >= CAP_MODE_ALL_CAPS) {
+            return CAP_MODE_ALL_CAPS;
+        }
+        return CAP_MODE_FIRST_UPPER;
+    }
+
+    public static List<Integer> buildOptionsArray(
+            boolean isSwipe,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
+        int[] opts = new int[OPTIONS_ARRAY_SIZE];
+        opts[0] = isSwipe ? 1 : 0;
+        opts[1] = 1;
+        opts[2] = 0;
+        opts[4] = clampCapitalizationMode(capitalizationMode);
+        opts[5] = autocorrectEnabled ? 0 : 1;
+        opts[8] = 1;
+        opts[9] = 1;
+        opts[10] = 0;
+        opts[11] = isSwipe ? 1 : 0;
+        opts[13] = 0;
+        opts[14] = 0;
+        opts[15] = 0;
+        List<Integer> list = new ArrayList<>(OPTIONS_ARRAY_SIZE);
+        for (int i = 0; i < OPTIONS_ARRAY_SIZE; i++) {
+            list.add(opts[i]);
+        }
+        return list;
     }
 
     public static byte[] encodeDictionaryNativeHandle(long handle) {

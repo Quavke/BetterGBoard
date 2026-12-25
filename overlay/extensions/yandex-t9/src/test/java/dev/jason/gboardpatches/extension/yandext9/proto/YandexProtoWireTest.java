@@ -141,30 +141,53 @@ public class YandexProtoWireTest {
     public void encodesDictionaryOpenParamsWithExactAllProtoFieldNumbers() {
         YandexT9ProtoModels.DictionaryOpenParams params =
                 new YandexT9ProtoModels.DictionaryOpenParams();
+        // Fresh params must default tapModelEffect to -1.0f so native open never overwrites it with 0.0f.
+        assertEquals(-1.0f, params.tapModelEffect, 1e-6f);
+        assertFalse(params.isUpdatable);
+        assertEquals(0, params.autocorrectType);
+        assertEquals(0, params.tapModelPredictFlags);
+
         params.sourceDir = "/data/dicts/ru/main_ru";
-        params.isUpdatable = true;
+        params.dictOffset = 0L;
+        params.dictSize = 12_345_678L;
+        params.isUpdatable = false;
         params.personalDictFilename = "/data/personal/personal_ru.dict";
-        params.autocorrectType = 1;
+        params.autocorrectType = 0;
         params.enablePersonalization = true;
         params.language = "ru";
+        params.personalizationEffect = 0.05f;
+        params.maxRelativeScoreGap = 0.5f;
+        params.minPredictionLength = 2;
+        params.maxDistance = 30.0f;
         params.enableGeometricFeatures = true;
+        params.disableMainBlacklist = true;
         params.additionalBlacklistPath = "/data/dicts/ru/blacklist_ru";
         params.enableAdditionalForms = true;
-        params.tapModelPredictFlags = YandexT9ProtoModels.TPF_PREDICT_BOTH;
+        params.maxRelativeSwipeScoreGap = 1000.0f;
+        params.tapModelPredictFlags = YandexT9ProtoModels.TPF_DISABLE;
 
         byte[] encoded = YandexT9ProtoModels.encodeDictionaryOpenParams(params);
         YandexProtoWire.Reader r = new YandexProtoWire.Reader(encoded);
 
         String sourceDir = null;
-        boolean isUpdatable = false;
+        long dictSize = 0L;
+        boolean sawField4 = false;
         String personal = null;
-        int acType = 0;
+        boolean sawField6 = false;
         boolean enablePers = false;
         String lang = null;
+        float tapModelEffect = 0f;
+        boolean sawTapModelEffect = false;
+        float persEffect = 0f;
+        float maxRelGap = 0f;
+        int minPredLen = 0;
+        float maxDist = 0f;
         boolean geom = false;
+        boolean disableMainBlacklist = false;
         String blacklist = null;
         boolean addForms = false;
-        int tapFlags = 0;
+        float maxRelSwipeGap = 0f;
+        boolean sawField34 = false;
 
         while (r.hasRemaining()) {
             int tag = r.readTag();
@@ -172,14 +195,19 @@ public class YandexProtoWireTest {
                 case 1:
                     sourceDir = r.readString();
                     break;
+                case 3:
+                    dictSize = r.readInt64();
+                    break;
                 case 4:
-                    isUpdatable = r.readBool();
+                    sawField4 = true;
+                    r.readBool();
                     break;
                 case 5:
                     personal = r.readString();
                     break;
                 case 6:
-                    acType = r.readInt32();
+                    sawField6 = true;
+                    r.readInt32();
                     break;
                 case 7:
                     enablePers = r.readBool();
@@ -187,8 +215,27 @@ public class YandexProtoWireTest {
                 case 9:
                     lang = r.readString();
                     break;
+                case 10:
+                    sawTapModelEffect = true;
+                    tapModelEffect = r.readFloat();
+                    break;
+                case 11:
+                    persEffect = r.readFloat();
+                    break;
+                case 14:
+                    maxRelGap = r.readFloat();
+                    break;
+                case 15:
+                    minPredLen = r.readUInt32();
+                    break;
+                case 16:
+                    maxDist = r.readFloat();
+                    break;
                 case 17:
                     geom = r.readBool();
+                    break;
+                case 18:
+                    disableMainBlacklist = r.readBool();
                     break;
                 case 21:
                     blacklist = r.readString();
@@ -196,8 +243,12 @@ public class YandexProtoWireTest {
                 case 29:
                     addForms = r.readBool();
                     break;
+                case 31:
+                    maxRelSwipeGap = r.readFloat();
+                    break;
                 case 34:
-                    tapFlags = r.readUInt32();
+                    sawField34 = true;
+                    r.readUInt32();
                     break;
                 default:
                     fail("Unexpected field number: " + YandexProtoWire.getFieldNumber(tag));
@@ -205,15 +256,85 @@ public class YandexProtoWireTest {
         }
 
         assertEquals("/data/dicts/ru/main_ru", sourceDir);
-        assertTrue(isUpdatable);
+        assertEquals(12_345_678L, dictSize);
+        assertFalse(sawField4);
         assertEquals("/data/personal/personal_ru.dict", personal);
-        assertEquals(1, acType);
+        assertFalse(sawField6);
         assertTrue(enablePers);
         assertEquals("ru", lang);
+        assertTrue(sawTapModelEffect);
+        assertEquals(-1.0f, tapModelEffect, 1e-6f);
+        assertEquals(0.05f, persEffect, 1e-6f);
+        assertEquals(0.5f, maxRelGap, 1e-6f);
+        assertEquals(2, minPredLen);
+        assertEquals(30.0f, maxDist, 1e-6f);
         assertTrue(geom);
+        assertTrue(disableMainBlacklist);
         assertEquals("/data/dicts/ru/blacklist_ru", blacklist);
         assertTrue(addForms);
-        assertEquals(3, tapFlags);
+        assertEquals(1000.0f, maxRelSwipeGap, 1e-4f);
+        assertFalse(sawField34);
+    }
+
+    @Test
+    public void encodesGetSuggestionsRequestWith20ElementOptionsArrayAndPrevWords() {
+        YandexT9ProtoModels.GetSuggestionsRequest tapReq =
+                new YandexT9ProtoModels.GetSuggestionsRequest();
+        tapReq.locale = "ru";
+        tapReq.input = "привкт";
+        tapReq.optionsArray = YandexT9ProtoModels.buildOptionsArray(false, 1, true);
+        tapReq.prevWordsInfo = Arrays.asList(
+                new YandexT9ProtoModels.WordInfo("to", false),
+                new YandexT9ProtoModels.WordInfo("want", false),
+                new YandexT9ProtoModels.WordInfo("", true)
+        );
+
+        List<Integer> tapOpts = decodeOptionsArray(
+                YandexT9ProtoModels.encodeGetSuggestionsRequest(tapReq));
+        assertEquals(20, tapOpts.size());
+        assertEquals(0, tapOpts.get(0).intValue());
+        assertEquals(1, tapOpts.get(1).intValue());
+        assertEquals(0, tapOpts.get(2).intValue());
+        assertEquals(1, tapOpts.get(4).intValue());
+        assertEquals(0, tapOpts.get(5).intValue());
+        assertEquals(1, tapOpts.get(8).intValue());
+        assertEquals(1, tapOpts.get(9).intValue());
+        assertEquals(0, tapOpts.get(10).intValue());
+        assertEquals(0, tapOpts.get(11).intValue());
+
+        YandexT9ProtoModels.GetSuggestionsRequest swipeReq =
+                new YandexT9ProtoModels.GetSuggestionsRequest();
+        swipeReq.locale = "ru";
+        swipeReq.optionsArray = YandexT9ProtoModels.buildOptionsArray(true, 99, false);
+
+        List<Integer> swipeOpts = decodeOptionsArray(
+                YandexT9ProtoModels.encodeGetSuggestionsRequest(swipeReq));
+        assertEquals(20, swipeOpts.size());
+        assertEquals(1, swipeOpts.get(0).intValue());
+        assertEquals(1, swipeOpts.get(1).intValue());
+        assertEquals(2, swipeOpts.get(4).intValue());
+        assertEquals(1, swipeOpts.get(5).intValue());
+        assertEquals(1, swipeOpts.get(8).intValue());
+        assertEquals(1, swipeOpts.get(9).intValue());
+        assertEquals(1, swipeOpts.get(11).intValue());
+
+        // Negative capMode clamps to 0
+        List<Integer> clampedNeg = YandexT9ProtoModels.buildOptionsArray(false, -5, true);
+        assertEquals(0, clampedNeg.get(4).intValue());
+    }
+
+    private static List<Integer> decodeOptionsArray(byte[] payload) {
+        List<Integer> options = new ArrayList<>();
+        YandexProtoWire.Reader r = new YandexProtoWire.Reader(payload);
+        while (r.hasRemaining()) {
+            int tag = r.readTag();
+            if (YandexProtoWire.getFieldNumber(tag) == 7) {
+                r.readPackedInt32(options);
+            } else {
+                r.skipField(tag);
+            }
+        }
+        return options;
     }
 
     @Test

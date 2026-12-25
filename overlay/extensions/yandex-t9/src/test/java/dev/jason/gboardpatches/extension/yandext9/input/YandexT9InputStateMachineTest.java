@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -15,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 
@@ -371,6 +373,8 @@ public final class YandexT9InputStateMachineTest {
         assertEquals("Spacebar drag must not emit synthetic cancel",
                 cancelsAfterTap, ui.syntheticCancelCount);
         assertEquals("a", editor.getFullText());
+        assertEquals("Spacebar trackpad delegation must reset composing state",
+                "", controller.getComposingWord());
     }
 
     @Test
@@ -626,6 +630,348 @@ public final class YandexT9InputStateMachineTest {
                 cancelsBefore, ui.syntheticCancelCount);
     }
 
+    @Test
+    public void testPlaceholderSubtypeAndSpacebarLocaleInference() {
+        // Placeholder / undefined subtypes must be stripped so Latin never resolves to "zz".
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("zz"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("zz-ZZ"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("zz_US"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("und"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("mul"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage("zxx"));
+        assertNull(GboardKeyLayoutInspector.normalizePrimaryLanguage(""));
+
+        List<Integer> enCodes = codePointsOf("qwertyuiopasdfghjklzxcvbnm");
+        List<Integer> ruCodes = codePointsOf("йцукенгшщзхъфывапролджэячсмитьбю");
+
+        assertEquals("en", GboardKeyLayoutInspector.detectLocale(enCodes, "zz"));
+        assertEquals("en", GboardKeyLayoutInspector.detectLocale(enCodes, "und"));
+        assertEquals("ru", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz"));
+        assertEquals("ru", GboardKeyLayoutInspector.detectLocale(ruCodes, "zxx"));
+
+        // Spacebar label inference overrides placeholder subtype and respects active script.
+        assertEquals("ru", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Русский"));
+        assertEquals("en", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("QWERTY"));
+        assertEquals("en", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("English (US)"));
+        assertEquals("uk", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Українська"));
+        assertEquals("be", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Беларуская"));
+        assertEquals("kk", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Қазақша"));
+        assertEquals("de", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Deutsch (QWERTY)"));
+        assertEquals("fr", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Français"));
+        assertEquals("es", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Español"));
+        assertEquals("tr", GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Türkçe"));
+        assertNull(GboardKeyLayoutInspector.inferLocaleFromSpacebarLabel("Пробел"));
+
+        assertEquals("ru", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz", "Русский"));
+        assertEquals("en", GboardKeyLayoutInspector.detectLocale(enCodes, "zz", "QWERTY"));
+        assertEquals("de", GboardKeyLayoutInspector.detectLocale(enCodes, "zz", "Deutsch"));
+        assertEquals("uk", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz", "Українська"));
+
+        // Bilingual spacebar labels pick the earliest script-compatible language name.
+        assertEquals("ru", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz", "Русский • English"));
+        assertEquals("en", GboardKeyLayoutInspector.detectLocale(enCodes, "zz", "Русский • English"));
+        assertEquals("ru", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz", "Русский • Українська"));
+        assertEquals("uk", GboardKeyLayoutInspector.detectLocale(ruCodes, "zz", "Українська • Русский"));
+        assertEquals("de", GboardKeyLayoutInspector.detectLocale(enCodes, "zz", "Deutsch • English"));
+        assertEquals("en", GboardKeyLayoutInspector.detectLocale(enCodes, "zz", "English • Deutsch"));
+    }
+
+    @Test
+    public void testStructuralSoftKeyDefReflectionExtraction() {
+        MockKeyData pressData = new MockKeyData("П");
+        MockActionDef pressAction = new MockActionDef(
+                MockActionType.PRESS,
+                Collections.singletonList(pressData),
+                Collections.singletonList("popup_ignored"));
+        MockActionDef longPressAction = new MockActionDef(
+                MockActionType.LONG_PRESS,
+                Collections.singletonList(new MockKeyData("Ё")),
+                Collections.singletonList("Ё"));
+        MockSoftKeyDef letterDef = new MockSoftKeyDef(
+                Arrays.asList(longPressAction, pressAction),
+                Arrays.<CharSequence>asList("1", "П"),
+                "П");
+
+        GboardKeyLayoutInspector.SoftKeyDefInfo letterInfo =
+                GboardKeyLayoutInspector.extractSoftKeyDefInfo(letterDef);
+        assertNotNull(letterInfo);
+        assertEquals("П", letterInfo.pressPayload);
+        assertEquals("П", letterInfo.pickPrimaryLetter());
+        assertEquals(2, letterInfo.labels.size());
+
+        // Spacebar def: labels has language hint, PRESS payload has single space " ".
+        MockSoftKeyDef spaceDef = new MockSoftKeyDef(
+                Collections.singletonList(new MockActionDef(
+                        MockActionType.PRESS,
+                        Collections.singletonList(new MockKeyData(" ")),
+                        Collections.<String>emptyList())),
+                Collections.<CharSequence>singletonList("Русский"),
+                "Пробел");
+        GboardKeyLayoutInspector.SoftKeyDefInfo spaceInfo =
+                GboardKeyLayoutInspector.extractSoftKeyDefInfo(spaceDef);
+        assertNotNull(spaceInfo);
+        assertEquals(" ", spaceInfo.pressPayload);
+        assertEquals("Русский", spaceInfo.pickPrimaryDisplayLabel());
+        assertNull(spaceInfo.pickPrimaryLetter());
+    }
+
+    @Test
+    public void testAsyncStaleSelectionUpdatedPrefixDoesNotWipeComposing() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        FakeClock clock = new FakeClock(10_000L);
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                true,
+                Collections.<String>emptyList(),
+                false);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.setMonotonicClockForTest(clock);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        long t = 1000L;
+        for (String ch : new String[] {"п", "р", "и", "в", "т"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 25L);
+            t += 50L;
+            clock.advance(50L);
+        }
+        assertEquals("привт", controller.getComposingWord());
+        assertFalse(ui.barHidden);
+
+        // 1. Stale Binder callback within 250ms grace window (even if editor lags behind) keeps state.
+        clock.advance(100L);
+        FakeTextEditor laggingEmptyEditor = new FakeTextEditor();
+        controller.onSelectionUpdated(0, 0, laggingEmptyEditor);
+        assertEquals("привт", controller.getComposingWord());
+        assertFalse(ui.barHidden);
+
+        // 2. Stale Binder prefix ("при") AFTER 250ms grace but within 1000ms lag window keeps state.
+        clock.advance(500L);
+        FakeTextEditor stalePrefixEditor = new FakeTextEditor();
+        stalePrefixEditor.setComposingText("при", 1);
+        controller.onSelectionUpdated(3, 3, stalePrefixEditor);
+        assertEquals("Stale prefix within lag window must not wipe composingWord",
+                "привт", controller.getComposingWord());
+        assertFalse("Stale prefix within lag window must not hide candidate bar", ui.barHidden);
+
+        // 3. Mid-word cursor move to prefix ("при") AFTER >1000ms lag window DOES reset composing state.
+        clock.advance(600L);
+        controller.onSelectionUpdated(3, 3, stalePrefixEditor);
+        assertEquals("Mid-word cursor move after lag window must reset composingWord",
+                "", controller.getComposingWord());
+        assertTrue("Mid-word cursor move after lag window must hide candidate bar", ui.barHidden);
+
+        // 4. Genuine external cursor jump to unrelated text after grace window DOES reset state.
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, findKeyByText(ruLayout, "п").centerX(), findKeyByText(ruLayout, "п").centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, findKeyByText(ruLayout, "п").centerX(), findKeyByText(ruLayout, "п").centerY(), t + 25L);
+        clock.advance(400L);
+        FakeTextEditor movedEditor = new FakeTextEditor();
+        movedEditor.commitText("другое", 1);
+        controller.onSelectionUpdated(6, 6, movedEditor);
+        assertEquals("", controller.getComposingWord());
+        assertTrue(ui.barHidden);
+    }
+
+    @Test
+    public void testSingleShotAutoShiftAndCapsLockCapMode() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
+        assertTrue("Shifted layout must report shifted=true", shiftedRuLayout.shifted);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. Single-shot auto-shift: Gboard stays visually shifted because of ACTION_CANCEL,
+        //    yet 2nd+ letters are lowercased ("Привет") and capMode=1 is passed to engine.
+        long t = 1000L;
+        for (String ch : new String[] {"П", "Р", "И", "В", "Е", "Т"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
+            assertNotNull("Missing shifted key: " + ch, key);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привет", editor.getFullText());
+        assertEquals("Привет", controller.getComposingWord());
+        assertEquals(YandexT9InputController.CAP_MODE_FIRST_UPPER, engine.lastCapMode);
+        assertTrue(engine.lastAutocorrectEnabled);
+
+        // Commit word with Space -> next mid-sentence word stays lowercase even if Gboard stayed shifted.
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                shiftedRuLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 100L;
+
+        for (String ch : new String[] {"К", "А", "К"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привет как", editor.getFullText());
+        assertEquals(YandexT9InputController.CAP_MODE_LOWER, engine.lastCapMode);
+
+        // Space before Caps Lock word.
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 100L;
+
+        // 2. Double-tap Shift -> Caps Lock keeps all letters uppercase and passes capMode=2.
+        GboardKeyLayoutInspector.KeyInfo shiftKey = findKeyByKind(
+                shiftedRuLayout, GboardKeyLayoutInspector.KeyKind.SHIFT);
+        assertNotNull(shiftKey);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, shiftKey.centerX(), shiftKey.centerY(), t);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, shiftKey.centerX(), shiftKey.centerY(), t + 30L);
+        t += 150L;
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, shiftKey.centerX(), shiftKey.centerY(), t);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, shiftKey.centerX(), shiftKey.centerY(), t + 30L);
+        t += 100L;
+
+        settings.autocorrectEnabled = false;
+        for (String ch : new String[] {"Д", "Е", "Л", "А"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привет как ДЕЛА", editor.getFullText());
+        assertEquals(YandexT9InputController.CAP_MODE_ALL_CAPS, engine.lastCapMode);
+        assertFalse("Autocorrect setting must flow to engine query", engine.lastAutocorrectEnabled);
+    }
+
+    @Test
+    public void testCachedGestureLayoutPreservedAcrossGesture() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo keyP = findKeyByText(ruLayout, "п");
+        assertNotNull(keyP);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        controller.setCachedGestureLayoutForTest(ruLayout);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, keyP.centerX(), keyP.centerY(), 1000L));
+        assertSame("cachedGestureLayout must stay valid after ACTION_DOWN",
+                ruLayout, controller.getCachedGestureLayout());
+
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, keyP.centerX() + 2f, keyP.centerY(), 1020L));
+        assertSame("cachedGestureLayout must stay valid during ACTION_MOVE",
+                ruLayout, controller.getCachedGestureLayout());
+
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, keyP.centerX() + 2f, keyP.centerY(), 1045L));
+        assertNull("cachedGestureLayout must clear after final ACTION_UP",
+                controller.getCachedGestureLayout());
+
+        // ACTION_CANCEL must also clear cachedGestureLayout.
+        controller.setCachedGestureLayoutForTest(ruLayout);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, keyP.centerX(), keyP.centerY(), 2000L);
+        assertSame(ruLayout, controller.getCachedGestureLayout());
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_CANCEL,
+                0, keyP.centerX(), keyP.centerY(), 2020L);
+        assertNull(controller.getCachedGestureLayout());
+    }
+
+    @Test
+    public void testArmSecondaryPointerPreservesGestureDownTimeForSyntheticCancel() {
+        YandexT9Diagnostics.resetForTests();
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo keyP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo keyR = findKeyByText(ruLayout, "р");
+        assertNotNull(keyP);
+        assertNotNull(keyR);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, keyP.centerX(), keyP.centerY(), 1000L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
+                1, keyR.centerX(), keyR.centerY(), 1035L));
+
+        assertEquals("armSecondaryPointer must NOT overwrite gestureDownTimeMs",
+                1000L, controller.getLastDownTimeMs());
+        assertEquals("Synthetic cancel must carry original gestureDownTimeMs",
+                1000L, ui.lastSyntheticCancelDownTimeMs);
+
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
+                1, keyR.centerX(), keyR.centerY(), 1065L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, keyP.centerX(), keyP.centerY(), 1100L));
+        assertEquals("пр", editor.getFullText());
+    }
+
     // ---- Test Helpers ----
 
     private static List<Integer> codePointsOf(String text) {
@@ -643,6 +989,15 @@ public final class YandexT9InputStateMachineTest {
                 "йцукенгшщзх",
                 "фывапролджэ",
                 "ячсмитьбю"
+        };
+        return buildLayoutFromRows("ru", rows);
+    }
+
+    private static GboardKeyLayoutInspector.LayoutSnapshot buildShiftedRussianLayout() {
+        String[] rows = new String[] {
+                "ЙЦУКЕНГШЩЗХ",
+                "ФЫВАПРОЛДЖЭ",
+                "ЯЧСМИТЬБЮ"
         };
         return buildLayoutFromRows("ru", rows);
     }
@@ -680,7 +1035,7 @@ public final class YandexT9InputStateMachineTest {
                 keys.add(new GboardKeyLayoutInspector.KeyInfo(
                         c * keyW, r * keyH, keyW - 4, keyH - 4,
                         GboardKeyLayoutInspector.KeyKind.LETTER,
-                        ch, Character.toLowerCase(cp), null, false));
+                        ch, Character.toLowerCase(cp), null, Character.isUpperCase(cp)));
             }
         }
         // Bottom row: Shift, Space, Backspace, Enter
@@ -794,6 +1149,8 @@ public final class YandexT9InputStateMachineTest {
         int queryCount;
         boolean lastQueryWasSwipe;
         int lastQueryPointCount;
+        int lastCapMode;
+        boolean lastAutocorrectEnabled = true;
         String lastAcceptedRecord = "";
 
         FakeEngine(String... locales) {
@@ -816,10 +1173,13 @@ public final class YandexT9InputStateMachineTest {
         public YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
                 String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
                 List<String> prevWords, boolean startOfSentence, String fullContext,
-                String packageName, boolean isSwipe) {
+                String packageName, boolean isSwipe,
+                int capitalizationMode, boolean autocorrectEnabled) {
             queryCount++;
             lastQueryWasSwipe = isSwipe;
             lastQueryPointCount = points != null ? points.size() : 0;
+            lastCapMode = capitalizationMode;
+            lastAutocorrectEnabled = autocorrectEnabled;
             return nextQueryResult;
         }
 
@@ -904,6 +1264,7 @@ public final class YandexT9InputStateMachineTest {
 
     private static final class FakeUi implements YandexT9InputController.UiPort {
         int syntheticCancelCount;
+        long lastSyntheticCancelDownTimeMs;
         int swipeTrailUpdateCount;
         int swipeTrailClearCount;
         boolean setupBannerShown;
@@ -949,8 +1310,74 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public void dispatchSyntheticCancel() {
+        public void dispatchSyntheticCancel(long gestureDownTimeMs) {
             syntheticCancelCount++;
+            lastSyntheticCancelDownTimeMs = gestureDownTimeMs;
+        }
+    }
+
+    private static final class FakeClock implements YandexT9InputController.MonotonicClock {
+        private long nowMs;
+
+        FakeClock(long initialMs) {
+            this.nowMs = initialMs;
+        }
+
+        void advance(long deltaMs) {
+            this.nowMs += deltaMs;
+        }
+
+        @Override
+        public long nowMs() {
+            return nowMs;
+        }
+    }
+
+    private enum MockActionType {
+        PRESS,
+        LONG_PRESS,
+        SLIDE_UP
+    }
+
+    private static final class MockKeyData {
+        @SuppressWarnings("unused")
+        private final int keyCode = 0;
+        @SuppressWarnings("unused")
+        private final Object payloadObj;
+
+        MockKeyData(Object payloadObj) {
+            this.payloadObj = payloadObj;
+        }
+    }
+
+    private static final class MockActionDef {
+        @SuppressWarnings("unused")
+        private final MockActionType kind;
+        @SuppressWarnings("unused")
+        private final List<MockKeyData> entries;
+        @SuppressWarnings("unused")
+        private final List<String> popupLabels;
+
+        MockActionDef(MockActionType kind, List<MockKeyData> entries, List<String> popupLabels) {
+            this.kind = kind;
+            this.entries = entries;
+            this.popupLabels = popupLabels;
+        }
+    }
+
+    private static final class MockSoftKeyDef {
+        @SuppressWarnings("unused")
+        private final List<MockActionDef> defs;
+        @SuppressWarnings("unused")
+        private final List<CharSequence> keyLabels;
+        @SuppressWarnings("unused")
+        private final String accessibilityDesc;
+
+        MockSoftKeyDef(List<MockActionDef> defs, List<CharSequence> keyLabels,
+                String accessibilityDesc) {
+            this.defs = defs;
+            this.keyLabels = keyLabels;
+            this.accessibilityDesc = accessibilityDesc;
         }
     }
 }

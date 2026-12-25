@@ -437,6 +437,62 @@ class ApplyOverlaySyntheticTest(unittest.TestCase):
                 CATALOG_PATH.read_bytes(),
             )
 
+            abi_text = snap1[
+                "patches/src/main/kotlin/dev/jason/gboardpatches/patches/gboard/shared/runtimeabi/RuntimeAbi.kt"
+            ].decode("utf-8")
+            self.assertIn(
+                'YANDEX_T9_RUNTIME_ON_INPUT_VIEW_STARTED('
+                '"Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;'
+                '->onInputViewStarted(Ljava/lang/Object;Landroid/view/View;Landroid/view/inputmethod/EditorInfo;Z)V")',
+                abi_text,
+            )
+
+            contract_test_src = (
+                OVERLAY_DIR
+                / "patches/src/test/kotlin/dev/jason/gboardpatches/patches/gboard/features/yandext9/GboardYandexT9PatchContractTest.kt"
+            ).read_text(encoding="utf-8")
+            for name, abi in apply_overlay.RUNTIME_CALL_ENTRIES:
+                descriptor = abi.split("->", 1)[1].split("(", 1)[1]
+                self.assertIn(f"RuntimeCallId.{name}", contract_test_src)
+                self.assertIn(f"({descriptor}", contract_test_src)
+
+            manifest_patch_src = (
+                OVERLAY_DIR
+                / "patches/src/main/kotlin/dev/jason/gboardpatches/patches/gboard/features/yandext9/GboardYandexT9ManifestPatch.kt"
+            ).read_text(encoding="utf-8")
+            self.assertIn('"@android:style/Theme.DeviceDefault"', manifest_patch_src)
+            self.assertNotIn("Theme.DeviceDefault.DayNight", manifest_patch_src)
+
+    def test_patch_runtime_abi_upgrades_stale_entry_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            upstream = Path(tmp) / "upstream"
+            self._create_mock_upstream(upstream)
+            abi_path = (
+                upstream
+                / "patches/src/main/kotlin/dev/jason/gboardpatches/patches/gboard/shared/runtimeabi/RuntimeAbi.kt"
+            )
+            abi_path.write_text(
+                'package dev.jason.gboardpatches.patches.gboard.shared.runtimeabi\n\n'
+                'internal enum class RuntimeCallId(internal val encodedAbi: String) {\n'
+                '    CALCULATOR_RUNTIME_ON_INPUT_WINDOW_HIDDEN("Ldev/jason/gboardpatches/extension/calculator/GboardCalculatorLifecycleRuntime;->onInputWindowHidden()V"),\n'
+                '    YANDEX_T9_RUNTIME_ON_INPUT_VIEW_STARTED("Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;->onInputViewStarted(Ljava/lang/Object;Landroid/view/inputmethod/EditorInfo;Z)V"),\n'
+                '}\n',
+                encoding="utf-8",
+            )
+
+            apply_overlay.patch_runtime_abi(upstream)
+            first = abi_path.read_text(encoding="utf-8")
+            apply_overlay.patch_runtime_abi(upstream)
+            second = abi_path.read_text(encoding="utf-8")
+
+            self.assertEqual(first, second)
+            for name, descriptor in apply_overlay.RUNTIME_CALL_ENTRIES:
+                self.assertEqual(first.count(f'{name}("{descriptor}")'), 1)
+            self.assertNotIn(
+                "->onInputViewStarted(Ljava/lang/Object;Landroid/view/inputmethod/EditorInfo;Z)V",
+                first,
+            )
+
 
 class ApplyOverlayRealUpstreamTest(unittest.TestCase):
     def test_real_upstream_v511_idempotency_and_contracts(self) -> None:

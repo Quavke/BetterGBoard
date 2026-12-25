@@ -2,6 +2,8 @@ package dev.jason.gboardpatches.extension.yandext9.settings;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -16,6 +18,7 @@ import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -43,6 +46,7 @@ import java.util.concurrent.RejectedExecutionException;
 
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetCatalog;
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetManager;
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
 
@@ -53,6 +57,7 @@ import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
  * class when merged as an extension DEX.
  */
 public final class YandexT9SetupActivity extends Activity {
+    private static final String TAG = "YandexT9Setup";
     private static final double BYTES_PER_MB = 1024.0 * 1024.0;
     private static final long PROGRESS_THROTTLE_MS = 80L;
 
@@ -86,8 +91,14 @@ public final class YandexT9SetupActivity extends Activity {
     private TextView languagesHeaderCount;
     private LinearLayout languagesListContainer;
 
+    private Button selfTestButton;
+    private Button refreshDiagButton;
+    private Button copyLogButton;
+    private TextView diagnosticsOutput;
+
     private volatile boolean busy;
     private volatile boolean destroyed;
+    private volatile String lastSelfTestOutput = "";
     private boolean updatingSwitches;
     private String currentFilter = "";
 
@@ -125,6 +136,7 @@ public final class YandexT9SetupActivity extends Activity {
         content.addView(buildStatusCard());
         content.addView(buildSettingsCard());
         content.addView(buildLanguagesCard());
+        content.addView(buildDiagnosticsCard());
 
         scrollView.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -328,13 +340,146 @@ public final class YandexT9SetupActivity extends Activity {
         return card;
     }
 
+    private View buildDiagnosticsCard() {
+        LinearLayout card = createCard();
+        card.addView(createSectionTitle("Диагностика и тест движка"));
+
+        selfTestButton = createStyledButton(
+                "Проверить движок (Self-Test)",
+                palette.accentBg, palette.accentOnBg);
+        LinearLayout.LayoutParams selfTestParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        selfTestButton.setOnClickListener(v -> startEngineSelfTest());
+        card.addView(selfTestButton, selfTestParams);
+
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.topMargin = dp(8);
+        rowParams.bottomMargin = dp(10);
+
+        refreshDiagButton = createStyledButton(
+                "Обновить", palette.secondaryBtnBg, palette.accentText);
+        refreshDiagButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        refreshDiagButton.setOnClickListener(v -> refreshDiagnosticsUi());
+        LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        refreshParams.setMarginEnd(dp(6));
+        actionRow.addView(refreshDiagButton, refreshParams);
+
+        copyLogButton = createStyledButton(
+                "Скопировать лог", palette.secondaryBtnBg, palette.accentText);
+        copyLogButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        copyLogButton.setOnClickListener(v -> copyDiagnosticsToClipboard());
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        copyParams.setMarginStart(dp(6));
+        actionRow.addView(copyLogButton, copyParams);
+
+        card.addView(actionRow, rowParams);
+
+        diagnosticsOutput = new TextView(this);
+        diagnosticsOutput.setTypeface(Typeface.MONOSPACE);
+        diagnosticsOutput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        diagnosticsOutput.setTextColor(palette.primaryText);
+        diagnosticsOutput.setTextIsSelectable(true);
+        diagnosticsOutput.setPadding(dp(10), dp(10), dp(10), dp(10));
+        diagnosticsOutput.setBackground(rounded(palette.inputBg, dp(10), palette.cardBorder, dp(1)));
+        card.addView(diagnosticsOutput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        return card;
+    }
+
+    private void startEngineSelfTest() {
+        if (destroyed || isFinishing() || worker.isShutdown()) {
+            return;
+        }
+        if (busy) {
+            Toast.makeText(this, "Дождитесь завершения текущей операции", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        busy = true;
+        showProgress("Запуск самопроверки движка...", 0L, -1L);
+        updateButtonsEnabledState();
+
+        try {
+            worker.execute(() -> {
+                String report;
+                try {
+                    report = YandexT9Engine.getInstance(this).runSelfTest();
+                } catch (Throwable t) {
+                    Log.w(TAG, "runSelfTest failed", t);
+                    YandexT9Diagnostics.recordError("setup.selfTest", t);
+                    report = "Self-Test exception: " + t.getClass().getSimpleName()
+                            + (t.getMessage() != null ? (": " + t.getMessage()) : "");
+                }
+                final String finalReport = report != null ? report : "";
+                postUi(() -> {
+                    lastSelfTestOutput = finalReport;
+                    busy = false;
+                    hideProgress();
+                    refreshAllUi();
+                    Toast.makeText(this, "Тест движка завершён", Toast.LENGTH_SHORT).show();
+                });
+            });
+        } catch (RejectedExecutionException rejected) {
+            Log.w(TAG, "Self-test execution rejected", rejected);
+            YandexT9Diagnostics.recordError("setup.selfTest", rejected);
+            busy = false;
+            hideProgress();
+            updateButtonsEnabledState();
+        }
+    }
+
+    private void refreshDiagnosticsUi() {
+        if (destroyed || isFinishing() || diagnosticsOutput == null) {
+            return;
+        }
+        diagnosticsOutput.setText(buildCombinedDiagnosticsReport());
+    }
+
+    private String buildCombinedDiagnosticsReport() {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append(YandexT9Diagnostics.formatSummary());
+        String selfTest = lastSelfTestOutput;
+        if (selfTest != null && !selfTest.isEmpty()) {
+            if (selfTest.startsWith("===")) {
+                sb.append("\n\n").append(selfTest);
+            } else {
+                sb.append("\n\n=== Self-Test ===\n").append(selfTest);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void copyDiagnosticsToClipboard() {
+        try {
+            Object service = getSystemService(Context.CLIPBOARD_SERVICE);
+            if (!(service instanceof ClipboardManager)) {
+                Toast.makeText(this, "Буфер обмена недоступен", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            ClipboardManager clipboard = (ClipboardManager) service;
+            clipboard.setPrimaryClip(ClipData.newPlainText(
+                    "Yandex T9 Diagnostics", buildCombinedDiagnosticsReport()));
+            Toast.makeText(this, "Лог диагностики скопирован", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Log.w(TAG, "copyDiagnosticsToClipboard failed", t);
+            YandexT9Diagnostics.recordError("setup.copyLog", t);
+            Toast.makeText(this, "Не удалось скопировать лог", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void onNeuroSwitchToggled(boolean checked) {
         if (!checked) {
             YandexT9Settings.setNeurocorrectEnabled(this, false);
             try {
                 YandexNeurocorrectEngine.getInstance(this).unloadAsync();
-            } catch (Throwable ignored) {
-                // Safe unload fallback.
+            } catch (Throwable t) {
+                Log.w(TAG, "neurocorrect unload failed", t);
+                YandexT9Diagnostics.recordError("setup.neuroUnload", t);
             }
             return;
         }
@@ -368,8 +513,9 @@ public final class YandexT9SetupActivity extends Activity {
                             YandexT9Settings.setNeurocorrectEnabled(this, false);
                             try {
                                 YandexNeurocorrectEngine.getInstance(this).unloadAsync();
-                            } catch (Throwable ignored) {
-                                // Continue deleting model files.
+                            } catch (Throwable t) {
+                                Log.w(TAG, "neurocorrect unload before delete failed", t);
+                                YandexT9Diagnostics.recordError("setup.neuroDeleteUnload", t);
                             }
                             assetManager.deleteNeurocorrect();
                         },
@@ -413,8 +559,9 @@ public final class YandexT9SetupActivity extends Activity {
                 listener -> {
                     try {
                         YandexT9Engine.getInstance(this).release();
-                    } catch (Throwable ignored) {
-                        // Proceed with file deletion even if engine was not initialized.
+                    } catch (Throwable t) {
+                        Log.w(TAG, "engine release before language delete failed", t);
+                        YandexT9Diagnostics.recordError("setup.langDeleteRelease", t);
                     }
                     assetManager.deleteLanguage(langCode);
                 },
@@ -519,6 +666,7 @@ public final class YandexT9SetupActivity extends Activity {
         deleteNeuroButton.setVisibility(neuroReady ? View.VISIBLE : View.GONE);
         updateButtonsEnabledState();
         rebuildLanguageRows();
+        refreshDiagnosticsUi();
     }
 
     private void rebuildLanguageRows() {
@@ -685,6 +833,10 @@ public final class YandexT9SetupActivity extends Activity {
         if (neuroSwitch != null) {
             neuroSwitch.setEnabled(enabled);
         }
+        if (selfTestButton != null) {
+            selfTestButton.setEnabled(enabled);
+            selfTestButton.setAlpha(enabled ? 1f : 0.55f);
+        }
     }
 
     private void setStatusBadge(TextView view, boolean ready) {
@@ -714,7 +866,9 @@ public final class YandexT9SetupActivity extends Activity {
             }
             YandexT9AssetCatalog.AssetFileEntry entry = catalog.getSharedEntry("neurocorrect");
             return entry != null ? entry.getDownloadSize() : 0L;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "resolveNeuroDownloadBytes failed", t);
+            YandexT9Diagnostics.recordError("setup.neuroSize", t);
             return 0L;
         }
     }

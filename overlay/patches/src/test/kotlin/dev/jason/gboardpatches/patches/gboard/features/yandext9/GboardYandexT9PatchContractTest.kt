@@ -81,7 +81,7 @@ class GboardYandexT9PatchContractTest {
 
         val expectedDescriptors = mapOf(
             RuntimeCallId.YANDEX_T9_RUNTIME_ON_INPUT_VIEW_STARTED to
-                "(Ljava/lang/Object;Landroid/view/inputmethod/EditorInfo;Z)V",
+                "(Ljava/lang/Object;Landroid/view/View;Landroid/view/inputmethod/EditorInfo;Z)V",
             RuntimeCallId.YANDEX_T9_RUNTIME_ON_SELECTION_UPDATED to
                 "(Ljava/lang/Object;Landroid/view/View;II)V",
             RuntimeCallId.YANDEX_T9_RUNTIME_ON_FINISH_INPUT_VIEW to "()V",
@@ -139,6 +139,7 @@ class GboardYandexT9PatchContractTest {
         val activity = activities.single()
         assertEquals("false", androidAttribute(activity, "exported"))
         assertEquals(YANDEX_T9_SETUP_ACTIVITY_THEME, androidAttribute(activity, "theme"))
+        assertEquals("@android:style/Theme.DeviceDefault", androidAttribute(activity, "theme"))
     }
 
     @Test

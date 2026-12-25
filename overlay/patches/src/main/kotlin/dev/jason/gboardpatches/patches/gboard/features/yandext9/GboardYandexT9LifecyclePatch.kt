@@ -60,7 +60,19 @@ internal val gboardYandexT9LifecyclePatch = bytecodePatch(
                 "must match or extend ${inputViewField.ownerDescriptor}"
         }
 
-        wrapOnStartInputView(onStartInputViewTarget)
+        check(
+            isTypeAssignableTo(
+                onStartInputViewTarget.ownerDescriptor,
+                setOf(inputViewField.ownerDescriptor),
+            ) { type ->
+                runCatching { mutableClass(type).superclass }.getOrNull()
+            },
+        ) {
+            "Yandex T9 startInputView owner ${onStartInputViewTarget.ownerDescriptor} " +
+                "must match or extend ${inputViewField.ownerDescriptor}"
+        }
+
+        wrapOnStartInputView(onStartInputViewTarget, inputViewField)
 
         val updateSelection = findMutableMethodOrThrow(onUpdateSelectionTarget)
         check(
@@ -127,9 +139,13 @@ private fun isTypeAssignableTo(
 
 /**
  * Wraps `onStartInputView(EditorInfo, boolean)` so the runtime delegate always executes after the
- * stock method returns with the original unmodified `p0..p2` parameter registers.
+ * stock method returns with the original unmodified `p0..p2` parameter registers and the live
+ * `InputView` field read from `p0`.
  */
-private fun BytecodePatchContext.wrapOnStartInputView(binding: GboardMethodTarget) {
+private fun BytecodePatchContext.wrapOnStartInputView(
+    binding: GboardMethodTarget,
+    inputViewField: GboardFieldTarget,
+) {
     check(binding.parameterTypes == listOf(EDITOR_INFO_TYPE, "Z") && binding.returnType == "V") {
         "Unexpected onStartInputView signature: ${binding.reference}"
     }
@@ -169,13 +185,15 @@ private fun BytecodePatchContext.wrapOnStartInputView(binding: GboardMethodTarge
         parameterTypes = binding.parameterTypes,
         returnType = binding.returnType,
         accessFlags = target.accessFlags,
-        registerCount = binding.parameterTypes.size + 1,
+        registerCount = binding.parameterTypes.size + 2,
         body = """
             invoke-direct/range {p0 .. p2}, $owner->$STOCK_START_INPUT_VIEW_HELPER_NAME${binding.descriptor}
 
+            iget-object v0, p0, ${inputViewField.reference}
+
             ${RuntimeCallEmitter.invoke(
                 RuntimeCallId.YANDEX_T9_RUNTIME_ON_INPUT_VIEW_STARTED,
-                "p0 .. p2",
+                "p0, v0, p1, p2",
             )}
 
             return-void

@@ -23,6 +23,8 @@ import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
+
 /**
  * Offline-first manager for downloading, verifying (SHA-256 / MD5), unpacking (with Zip Slip
  * protection), and storing Yandex T9 native libraries, dictionaries, shared models, and the
@@ -52,28 +54,39 @@ public final class YandexT9AssetManager {
         void onProgress(String stage, long bytesRead, long totalBytes);
     }
 
+    interface CatalogLoader {
+        YandexT9AssetCatalog load() throws IOException;
+    }
+
     private static volatile YandexT9AssetManager instance;
 
     private final Context appContext;
     private final File nativeLibDir;
     private final File dataRootDir;
+    private final CatalogLoader catalogLoader;
     private final Object catalogLock = new Object();
     private final Object downloadLock = new Object();
     private volatile YandexT9AssetCatalog cachedCatalog;
 
     private YandexT9AssetManager(Context appContext, File nativeLibDir, File dataRootDir,
-            YandexT9AssetCatalog preloadedCatalog) {
+            YandexT9AssetCatalog preloadedCatalog, CatalogLoader catalogLoader) {
         this.appContext = appContext;
         this.nativeLibDir = nativeLibDir;
         this.dataRootDir = dataRootDir;
         this.cachedCatalog = preloadedCatalog;
+        this.catalogLoader = catalogLoader;
     }
 
     /**
      * Explicit directory-backed constructor for isolated storage layouts and JVM unit tests.
      */
     public YandexT9AssetManager(File nativeLibDir, File dataRootDir, YandexT9AssetCatalog catalog) {
-        this(null, nativeLibDir, dataRootDir, catalog);
+        this(null, nativeLibDir, dataRootDir, catalog, null);
+    }
+
+    /** Package-private constructor for JVM tests verifying catalog load retry behavior. */
+    YandexT9AssetManager(File nativeLibDir, File dataRootDir, CatalogLoader catalogLoader) {
+        this(null, nativeLibDir, dataRootDir, null, catalogLoader);
     }
 
     public static YandexT9AssetManager getInstance(Context context) {
@@ -96,7 +109,7 @@ public final class YandexT9AssetManager {
             File nativeRoot = storageCtx.getDir(NATIVE_DIR_NAME, Context.MODE_PRIVATE);
             File nativeAbiDir = new File(nativeRoot, YandexNativeLibraryLoader.SUPPORTED_ABI);
             File dataRoot = new File(storageCtx.getFilesDir(), DATA_DIR_NAME);
-            current = new YandexT9AssetManager(appCtx, nativeAbiDir, dataRoot, null);
+            current = new YandexT9AssetManager(appCtx, nativeAbiDir, dataRoot, null, null);
             instance = current;
             return current;
         }
@@ -125,14 +138,26 @@ public final class YandexT9AssetManager {
                 return catalog;
             }
             try {
-                catalog = YandexT9AssetCatalog.loadFromAssets(appContext);
+                catalog = catalogLoader != null
+                        ? catalogLoader.load()
+                        : YandexT9AssetCatalog.loadFromAssets(appContext);
             } catch (Throwable t) {
                 safeLogWarn("Failed to load Yandex T9 asset catalog: " + t.getMessage());
-                catalog = YandexT9AssetCatalog.empty();
+                YandexT9Diagnostics.recordError("assetCatalog", t);
+                return YandexT9AssetCatalog.empty();
             }
-            cachedCatalog = catalog;
-            return catalog;
+            if (catalog != null && !isCatalogEmpty(catalog)) {
+                cachedCatalog = catalog;
+                return catalog;
+            }
+            return catalog != null ? catalog : YandexT9AssetCatalog.empty();
         }
+    }
+
+    private static boolean isCatalogEmpty(YandexT9AssetCatalog catalog) {
+        return catalog.getAllLanguageCodes().isEmpty()
+                && catalog.getT9NativeLibs().isEmpty()
+                && catalog.getNeurocorrectNativeLibs().isEmpty();
     }
 
     public File getNativeLibDir() {

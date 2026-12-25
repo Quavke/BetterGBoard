@@ -2,9 +2,11 @@ package dev.jason.gboardpatches.extension.yandext9;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Resources;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -15,7 +17,9 @@ import android.widget.FrameLayout;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Locale;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
@@ -31,6 +35,8 @@ import dev.jason.gboardpatches.extension.yandext9.ui.YandexT9CandidateBarView;
  * can ever propagate into Gboard.
  */
 public final class GboardYandexT9LifecycleRuntime {
+    private static final String TAG = "YandexT9Lifecycle";
+    private static final int MIN_KEYBOARD_BODY_HEIGHT_DP = 88;
     private static final Object LOCK = new Object();
     private static volatile Handler mainHandler;
 
@@ -47,32 +53,55 @@ public final class GboardYandexT9LifecycleRuntime {
 
     public static void onInputViewStarted(Object service, EditorInfo editorInfo,
             boolean restarting) {
+        onInputViewStarted(service, null, editorInfo, restarting);
+    }
+
+    public static void onInputViewStarted(InputMethodService service, View inputView,
+            EditorInfo editorInfo, boolean restarting) {
+        onInputViewStarted((Object) service, inputView, editorInfo, restarting);
+    }
+
+    public static void onInputViewStarted(Object service, View inputView,
+            EditorInfo editorInfo, boolean restarting) {
         try {
             if (!(service instanceof InputMethodService)) {
                 return;
             }
             InputMethodService ims = (InputMethodService) service;
+            YandexT9InputController.EditorFieldInfo fieldInfo =
+                    YandexT9InputController.EditorFieldInfo.from(editorInfo);
+            boolean eligible = fieldInfo != null && fieldInfo.isEligibleForT9();
+            boolean inputViewAttached = inputView != null && inputView.isAttachedToWindow();
+            YandexT9Diagnostics.recordStartInputView(
+                    fieldInfo != null ? fieldInfo.packageName : "",
+                    fieldInfo != null ? fieldInfo.inputType : 0,
+                    eligible,
+                    inputViewAttached);
+
             YandexT9InputController activeController;
             synchronized (LOCK) {
                 activeService = new WeakReference<>(ims);
                 activeEditorInfo = new WeakReference<>(editorInfo);
+                if (inputView != null) {
+                    activeInputView = new WeakReference<>(inputView);
+                }
                 if (!restarting) {
                     activeSoftKeyboardView.clear();
                 }
                 activeController = getOrCreateControllerLocked(ims);
             }
             if (activeController != null) {
-                activeController.onInputViewStarted(
-                        YandexT9InputController.EditorFieldInfo.from(editorInfo), restarting);
+                activeController.onInputViewStarted(fieldInfo, restarting);
             }
-        } catch (Throwable ignored) {
-            // Never escape into Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("onInputViewStarted", t);
         }
     }
 
     public static void onSelectionUpdated(Object service, View inputView,
             int selectionStart, int selectionEnd) {
         try {
+            YandexT9Diagnostics.recordSelectionUpdated();
             if (!(service instanceof InputMethodService)) {
                 return;
             }
@@ -92,13 +121,14 @@ public final class GboardYandexT9LifecycleRuntime {
             activeController.onSelectionUpdated(
                     selectionStart, selectionEnd,
                     YandexT9InputController.wrapInputConnection(ic));
-        } catch (Throwable ignored) {
-            // Never escape into Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("onSelectionUpdated", t);
         }
     }
 
     public static void onFinishInputView() {
         try {
+            YandexT9Diagnostics.recordFinishInputView();
             YandexT9InputController activeController;
             View prevInput;
             View prevSoft;
@@ -112,13 +142,14 @@ public final class GboardYandexT9LifecycleRuntime {
                 activeController.onSessionEnded();
             }
             cleanupOverlaysOnMain(prevInput, prevSoft);
-        } catch (Throwable ignored) {
-            // Never escape into Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("onFinishInputView", t);
         }
     }
 
     public static void onInputWindowHidden() {
         try {
+            YandexT9Diagnostics.recordWindowHidden();
             YandexT9InputController activeController;
             View prevInput;
             View prevSoft;
@@ -134,8 +165,8 @@ public final class GboardYandexT9LifecycleRuntime {
                 activeController.onSessionEnded();
             }
             cleanupOverlaysOnMain(prevInput, prevSoft);
-        } catch (Throwable ignored) {
-            // Never escape into Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("onInputWindowHidden", t);
         }
     }
 
@@ -144,6 +175,21 @@ public final class GboardYandexT9LifecycleRuntime {
             if (softKeyboardView == null || event == null) {
                 return false;
             }
+            YandexT9InputController currentController;
+            synchronized (LOCK) {
+                currentController = controller;
+            }
+            if (currentController != null && currentController.isDispatchingSyntheticCancel()) {
+                return false;
+            }
+
+            boolean isHeader = isHeaderSoftKeyboardView(softKeyboardView);
+            YandexT9Diagnostics.recordTouchSeen(isHeader);
+            if (isHeader) {
+                // Never overwrite activeSoftKeyboardView with header/toolbar SoftKeyboardView.
+                return false;
+            }
+
             InputMethodService ims;
             YandexT9InputController activeController;
             synchronized (LOCK) {
@@ -168,9 +214,73 @@ public final class GboardYandexT9LifecycleRuntime {
                 return false;
             }
             return activeController.dispatchAndroidMotionEvent(softKeyboardView, event, ic, ims);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            logAndRecordError("interceptSoftKeyboardTouch", t);
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_EXCEPTION,
+                    t.getClass().getSimpleName() + ": " + t.getMessage());
             return false;
         }
+    }
+
+    private static boolean isHeaderSoftKeyboardView(View softKeyboardView) {
+        if (softKeyboardView == null) {
+            return true;
+        }
+        // Prefer explicit resource-name classification before height heuristics so compact,
+        // landscape, or floating keyboard bodies (<120dp) are never misclassified as headers.
+        View current = softKeyboardView;
+        for (int depth = 0; depth < 4 && current != null; depth++) {
+            String resName = safeResourceEntryName(current);
+            if (!resName.isEmpty()) {
+                if (resName.contains("body") || resName.contains("keyboard_body")) {
+                    return false;
+                }
+                if (resName.contains("header")
+                        || resName.contains("strip")
+                        || resName.contains("access_point")
+                        || resName.contains("candidates")) {
+                    return true;
+                }
+            }
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        Context context = softKeyboardView.getContext();
+        float density = context != null
+                ? context.getResources().getDisplayMetrics().density : 1f;
+        int minBodyHeightPx = Math.max(1, Math.round(MIN_KEYBOARD_BODY_HEIGHT_DP * density));
+        int height = softKeyboardView.getHeight();
+        return height > 0 && height < minBodyHeightPx;
+    }
+
+    private static String safeResourceEntryName(View view) {
+        int id = view.getId();
+        if (id == View.NO_ID) {
+            return "";
+        }
+        try {
+            Resources resources = view.getResources();
+            if (resources == null) {
+                return "";
+            }
+            String name = resources.getResourceEntryName(id);
+            return name == null ? "" : name.toLowerCase(Locale.ROOT);
+        } catch (Resources.NotFoundException notFound) {
+            return "";
+        } catch (Throwable t) {
+            logAndRecordError("safeResourceEntryName", t);
+            return "";
+        }
+    }
+
+    private static void logAndRecordError(String stage, Throwable error) {
+        try {
+            Log.w(TAG, stage + " failed", error);
+        } catch (Throwable ignored) {
+            // Pure-JVM environments stub android.util.Log.
+        }
+        YandexT9Diagnostics.recordError(stage, error);
     }
 
     private static YandexT9InputController getOrCreateControllerLocked(Context context) {
@@ -269,13 +379,13 @@ public final class GboardYandexT9LifecycleRuntime {
                 handler.post(() -> {
                     try {
                         action.run();
-                    } catch (Throwable ignored) {
-                        // Never escape into Gboard.
+                    } catch (Throwable t) {
+                        logAndRecordError("postToMain.run", t);
                     }
                 });
             }
-        } catch (Throwable ignored) {
-            // Never escape into Gboard.
+        } catch (Throwable t) {
+            logAndRecordError("postToMain", t);
         }
     }
 
@@ -393,8 +503,12 @@ public final class GboardYandexT9LifecycleRuntime {
                 boolean willAutocorrect, String neuroOriginal, String neuroCorrected) {
             postToMain(() -> {
                 View inputView = resolveInputView();
+                View softKeyboardView;
+                synchronized (LOCK) {
+                    softKeyboardView = activeSoftKeyboardView.get();
+                }
                 YandexT9CandidateBarView.Placement placement =
-                        YandexT9CandidateBarView.resolvePlacement(inputView);
+                        YandexT9CandidateBarView.resolvePlacement(inputView, softKeyboardView);
                 if (placement == null) {
                     return;
                 }
@@ -411,8 +525,12 @@ public final class GboardYandexT9LifecycleRuntime {
         public void showSetupBanner() {
             postToMain(() -> {
                 View inputView = resolveInputView();
+                View softKeyboardView;
+                synchronized (LOCK) {
+                    softKeyboardView = activeSoftKeyboardView.get();
+                }
                 YandexT9CandidateBarView.Placement placement =
-                        YandexT9CandidateBarView.resolvePlacement(inputView);
+                        YandexT9CandidateBarView.resolvePlacement(inputView, softKeyboardView);
                 if (placement == null) {
                     return;
                 }
@@ -462,14 +580,14 @@ public final class GboardYandexT9LifecycleRuntime {
                     Intent intent = new Intent(appContext, YandexT9SetupActivity.class);
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     appContext.startActivity(intent);
-                } catch (Throwable ignored) {
-                    // Launch failure must never crash Gboard.
+                } catch (Throwable t) {
+                    logAndRecordError("openSetupActivity", t);
                 }
             });
         }
 
         @Override
-        public void dispatchSyntheticCancel() {
+        public void dispatchSyntheticCancel(long gestureDownTimeMs) {
             View softKeyboardView;
             YandexT9InputController ctrl;
             synchronized (LOCK) {
@@ -479,8 +597,10 @@ public final class GboardYandexT9LifecycleRuntime {
             if (softKeyboardView == null || ctrl == null) {
                 return;
             }
+            long cancelDownTime = gestureDownTimeMs > 0L
+                    ? gestureDownTimeMs : ctrl.getLastDownTimeMs();
             MotionEvent cancelEvent = MotionEvent.obtain(
-                    ctrl.getLastDownTimeMs(),
+                    cancelDownTime,
                     ctrl.getLastEventTimeMs(),
                     MotionEvent.ACTION_CANCEL,
                     ctrl.getLastTouchX(),

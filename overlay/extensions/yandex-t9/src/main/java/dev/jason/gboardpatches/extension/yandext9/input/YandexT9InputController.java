@@ -12,7 +12,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
+import dev.jason.gboardpatches.extension.yandext9.assets.YandexNativeLibraryLoader;
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetManager;
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
@@ -43,7 +45,14 @@ public final class YandexT9InputController {
     public static final int TYPE_TEXT_VARIATION_VISIBLE_PASSWORD = 0x00000090;
     public static final int TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS = 0x000000d0;
     public static final int TYPE_TEXT_VARIATION_WEB_PASSWORD = 0x000000e0;
+    public static final int TYPE_TEXT_FLAG_CAP_CHARACTERS = 0x00001000;
+    public static final int TYPE_TEXT_FLAG_CAP_WORDS = 0x00002000;
+    public static final int TYPE_TEXT_FLAG_CAP_SENTENCES = 0x00004000;
     public static final int TYPE_TEXT_FLAG_NO_SUGGESTIONS = 0x00080000;
+
+    public static final int CAP_MODE_LOWER = 0;
+    public static final int CAP_MODE_FIRST_UPPER = 1;
+    public static final int CAP_MODE_ALL_CAPS = 2;
 
     private static final int CONTEXT_LOOKBACK_CHARS = 256;
     private static final int MAX_SWIPE_POINTS = 256;
@@ -51,9 +60,27 @@ public final class YandexT9InputController {
     private static final int MIN_NEURO_WORDS = 3;
     private static final int MIN_NEURO_CHARS = 14;
     private static final int MAX_NEURO_CHARS = 240;
+    private static final long COMPOSING_SELECTION_GRACE_MS = 250L;
+    private static final long STALE_PREFIX_GRACE_MS = 1000L;
+    private static final long DOUBLE_TAP_SHIFT_MS = 300L;
+
+    interface MonotonicClock {
+        long nowMs();
+    }
+
+    private static final MonotonicClock DEFAULT_MONOTONIC_CLOCK = new MonotonicClock() {
+        @Override
+        public long nowMs() {
+            return System.nanoTime() / 1_000_000L;
+        }
+    };
 
     public interface EnginePort {
         boolean ensureLoadedForLocale(String locale);
+
+        default boolean isNativeLoaded() {
+            return true;
+        }
 
         void updateKeyboardLayout(String locale, String layoutId, int width, int height,
                 int mostCommonKeyWidth, int mostCommonKeyHeight,
@@ -61,7 +88,8 @@ public final class YandexT9InputController {
 
         YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale, String typedInput,
                 List<YandexT9ProtoModels.TouchPoint> points, List<String> prevWords,
-                boolean startOfSentence, String fullContext, String packageName, boolean isSwipe);
+                boolean startOfSentence, String fullContext, String packageName, boolean isSwipe,
+                int capitalizationMode, boolean autocorrectEnabled);
 
         void recordAcceptedWord(String locale, String typedWord, String acceptedWord,
                 String prevWord, boolean isSwipe);
@@ -104,6 +132,10 @@ public final class YandexT9InputController {
 
         boolean isCoreEngineReady();
 
+        default boolean isLanguageDownloaded(String locale) {
+            return true;
+        }
+
         boolean isSetupBannerDismissed();
 
         void dismissSetupBanner();
@@ -123,7 +155,7 @@ public final class YandexT9InputController {
 
         void openSetupActivity();
 
-        void dispatchSyntheticCancel();
+        void dispatchSyntheticCancel(long gestureDownTimeMs);
     }
 
     public static final class EditorFieldInfo {
@@ -147,6 +179,7 @@ public final class YandexT9InputController {
             if (inputClass != TYPE_CLASS_TEXT) {
                 return false;
             }
+            // Respect explicit opt-out (e.g. OTP/code/custom sensitive fields that omit password variation).
             if ((inputType & TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) {
                 return false;
             }
@@ -157,6 +190,18 @@ public final class YandexT9InputController {
                     && variation != TYPE_TEXT_VARIATION_URI
                     && variation != TYPE_TEXT_VARIATION_EMAIL_ADDRESS
                     && variation != TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS;
+        }
+
+        public boolean isCapCharacters() {
+            return (inputType & TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0;
+        }
+
+        public boolean isCapWords() {
+            return (inputType & TYPE_TEXT_FLAG_CAP_WORDS) != 0;
+        }
+
+        public boolean isCapSentences() {
+            return (inputType & TYPE_TEXT_FLAG_CAP_SENTENCES) != 0;
         }
     }
 
@@ -194,6 +239,7 @@ public final class YandexT9InputController {
     private final UiPort ui;
     private final long longPressTimeoutMs;
     private final float touchSlopPx;
+    private volatile MonotonicClock monotonicClock = DEFAULT_MONOTONIC_CLOCK;
 
     private final Object stateLock = new Object();
 
@@ -208,6 +254,7 @@ public final class YandexT9InputController {
     private final StringBuilder composingWord = new StringBuilder();
     private final List<YandexT9ProtoModels.TouchPoint> composingTapPoints = new ArrayList<>();
     private long composingStartTimeMs;
+    private long lastComposingEditMonotonicMs;
     private boolean composingWasSwipe;
     private boolean suppressAutocorrectForCurrentWord;
     private YandexT9ProtoModels.SuggestionsResult lastResult =
@@ -217,6 +264,12 @@ public final class YandexT9InputController {
     private String lastNeuroRequestedSentence = "";
     private String pendingNeuroOriginal;
     private String pendingNeuroCorrected;
+
+    // Shift / Auto-Shift tracking (compensates for ACTION_CANCEL keeping Gboard Shift visually ON)
+    private boolean userSingleShift;
+    private boolean userCapsLock;
+    private boolean shiftConsumedWhileLayoutShifted;
+    private long lastShiftTapTimeMs;
 
     // Active touch gesture state
     private boolean dispatchingSyntheticCancel;
@@ -230,7 +283,8 @@ public final class YandexT9InputController {
     private float downY;
     private float lastTouchX;
     private float lastTouchY;
-    private long downTimeMs;
+    private long gestureDownTimeMs;
+    private long pointerDownTimeMs;
     private long lastEventTimeMs;
     private GboardKeyLayoutInspector.KeyInfo downKey;
     private boolean gestureDelegatedToStock;
@@ -272,7 +326,7 @@ public final class YandexT9InputController {
     }
 
     public long getLastDownTimeMs() {
-        return downTimeMs;
+        return gestureDownTimeMs;
     }
 
     public long getLastEventTimeMs() {
@@ -293,6 +347,22 @@ public final class YandexT9InputController {
         }
     }
 
+    void setMonotonicClockForTest(MonotonicClock clock) {
+        this.monotonicClock = clock != null ? clock : DEFAULT_MONOTONIC_CLOCK;
+    }
+
+    GboardKeyLayoutInspector.LayoutSnapshot getCachedGestureLayout() {
+        synchronized (stateLock) {
+            return cachedGestureLayout;
+        }
+    }
+
+    void setCachedGestureLayoutForTest(GboardKeyLayoutInspector.LayoutSnapshot layout) {
+        synchronized (stateLock) {
+            this.cachedGestureLayout = layout;
+        }
+    }
+
     public void onInputViewStarted(EditorFieldInfo editorFieldInfo, boolean restarting) {
         synchronized (stateLock) {
             sessionGeneration++;
@@ -300,15 +370,26 @@ public final class YandexT9InputController {
             lastSyncedLayoutHash = 0;
             lastSyncedLayoutId = "";
             resetComposingStateLocked();
-            resetGestureStateLocked();
+            resetGestureStateLocked(true);
+            resetShiftStateLocked();
             lastNeuroRequestedSentence = "";
         }
         ui.clearSwipeTrail();
-        if (editorFieldInfo == null || !editorFieldInfo.isEligibleForT9() || !settings.isEnabled()) {
+        if (!settings.isEnabled()) {
+            YandexT9Diagnostics.recordBypass(YandexT9Diagnostics.BYPASS_DISABLED, "pref_disabled");
+            ui.hideBar();
+            return;
+        }
+        if (editorFieldInfo == null || !editorFieldInfo.isEligibleForT9()) {
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_INELIGIBLE_FIELD,
+                    describeEditorField(editorFieldInfo));
             ui.hideBar();
             return;
         }
         if (!settings.isCoreEngineReady()) {
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_SETUP_INCOMPLETE, "core_not_ready");
             if (!settings.isSetupBannerDismissed()) {
                 ui.showSetupBanner();
             } else {
@@ -344,7 +425,18 @@ public final class YandexT9InputController {
                 if (!currentComposing.isEmpty()) {
                     CharSequence before = safeTextBeforeCursor(
                             editor, currentComposing.length() + 4);
-                    if (before == null || !before.toString().endsWith(currentComposing)) {
+                    String beforeStr = before != null ? before.toString() : "";
+                    boolean exactMatch = beforeStr.endsWith(currentComposing);
+                    long nowMs = monotonicClock.nowMs();
+                    long elapsedSinceEdit = lastComposingEditMonotonicMs > 0L
+                            ? (nowMs - lastComposingEditMonotonicMs) : Long.MAX_VALUE;
+                    boolean withinGrace = elapsedSinceEdit >= 0L
+                            && elapsedSinceEdit < COMPOSING_SELECTION_GRACE_MS;
+                    boolean withinStalePrefixWindow = elapsedSinceEdit >= 0L
+                            && elapsedSinceEdit < STALE_PREFIX_GRACE_MS;
+                    boolean stalePrefix = withinStalePrefixWindow
+                            && isStaleComposingPrefix(beforeStr, currentComposing);
+                    if (!exactMatch && !withinGrace && !stalePrefix) {
                         resetComposingStateLocked();
                         hideBar = true;
                     }
@@ -370,7 +462,8 @@ public final class YandexT9InputController {
             lastSyncedLayoutHash = 0;
             lastSyncedLayoutId = "";
             resetComposingStateLocked();
-            resetGestureStateLocked();
+            resetGestureStateLocked(true);
+            resetShiftStateLocked();
             activeEditorField = null;
         }
         ui.clearSwipeTrail();
@@ -407,6 +500,20 @@ public final class YandexT9InputController {
             float x,
             float y,
             long eventTimeMs) {
+        long downTime = actionMasked == ACTION_DOWN ? eventTimeMs : gestureDownTimeMs;
+        return onTouchEventInternal(layout, editor, actionMasked, pointerId, x, y,
+                downTime, eventTimeMs);
+    }
+
+    private boolean onTouchEventInternal(
+            GboardKeyLayoutInspector.LayoutSnapshot layout,
+            TextEditorPort editor,
+            int actionMasked,
+            int pointerId,
+            float x,
+            float y,
+            long rawDownTimeMs,
+            long eventTimeMs) {
         if (dispatchingSyntheticCancel) {
             return false;
         }
@@ -416,49 +523,127 @@ public final class YandexT9InputController {
         lastEventTimeMs = eventTimeMs;
 
         // Pre-flight eligibility checks: pass through transparently to stock Gboard when inactive.
-        if (activeEditorField == null || !activeEditorField.isEligibleForT9()
-                || !settings.isEnabled() || editor == null || layout == null
-                || !layout.isAlphabeticKeyboard()) {
+        if (!settings.isEnabled()) {
+            if (actionMasked == ACTION_DOWN) {
+                YandexT9Diagnostics.recordBypass(
+                        YandexT9Diagnostics.BYPASS_DISABLED, "pref_disabled");
+            }
             if (actionMasked == ACTION_DOWN || actionMasked == ACTION_CANCEL) {
-                resetGestureAndTrail();
+                resetGestureAndTrail(true);
+            }
+            return false;
+        }
+        if (activeEditorField == null || !activeEditorField.isEligibleForT9() || editor == null) {
+            if (actionMasked == ACTION_DOWN) {
+                String detail = editor == null
+                        ? "null_ic"
+                        : describeEditorField(activeEditorField);
+                YandexT9Diagnostics.recordBypass(
+                        YandexT9Diagnostics.BYPASS_INELIGIBLE_FIELD, detail);
+            }
+            if (actionMasked == ACTION_DOWN || actionMasked == ACTION_CANCEL) {
+                resetGestureAndTrail(true);
+            }
+            return false;
+        }
+        if (layout == null) {
+            if (actionMasked == ACTION_DOWN) {
+                YandexT9Diagnostics.recordBypass(
+                        YandexT9Diagnostics.BYPASS_NO_LAYOUT, "null_layout");
+            }
+            if (actionMasked == ACTION_DOWN || actionMasked == ACTION_CANCEL) {
+                resetGestureAndTrail(true);
+            }
+            return false;
+        }
+        if (!layout.isAlphabeticKeyboard()) {
+            if (actionMasked == ACTION_DOWN) {
+                YandexT9Diagnostics.recordBypass(
+                        YandexT9Diagnostics.BYPASS_TOO_FEW_LETTERS,
+                        "letters=" + layout.letterKeyCount + "/"
+                                + GboardKeyLayoutInspector.MIN_ALPHABETIC_LETTER_KEYS
+                                + " keys=" + layout.keys.size()
+                                + " locale=" + layout.locale);
+            }
+            if (actionMasked == ACTION_DOWN || actionMasked == ACTION_CANCEL) {
+                resetGestureAndTrail(true);
             }
             return false;
         }
 
         if (engine == null || !engine.ensureLoadedForLocale(layout.locale)) {
             if (actionMasked == ACTION_DOWN) {
-                resetGestureAndTrail();
-                if (!settings.isCoreEngineReady() && !settings.isSetupBannerDismissed()) {
-                    ui.showSetupBanner();
+                resetGestureAndTrail(true);
+                if (!settings.isCoreEngineReady()) {
+                    YandexT9Diagnostics.recordBypass(
+                            YandexT9Diagnostics.BYPASS_SETUP_INCOMPLETE,
+                            "core_not_ready locale=" + layout.locale);
+                    if (!settings.isSetupBannerDismissed()) {
+                        ui.showSetupBanner();
+                    } else {
+                        ui.hideBar();
+                    }
+                } else if (!settings.isLanguageDownloaded(layout.locale)) {
+                    YandexT9Diagnostics.recordBypass(
+                            YandexT9Diagnostics.BYPASS_LOCALE_NOT_DOWNLOADED,
+                            "locale=" + layout.locale);
+                    ui.hideBar();
+                } else if (engine != null && !engine.isNativeLoaded()) {
+                    YandexT9Diagnostics.recordBypass(
+                            YandexT9Diagnostics.BYPASS_NATIVE_LOAD_FAILED,
+                            "locale=" + layout.locale);
+                    ui.hideBar();
                 } else {
+                    YandexT9Diagnostics.recordBypass(
+                            YandexT9Diagnostics.BYPASS_DICT_OPEN_FAILED,
+                            "locale=" + layout.locale);
                     ui.hideBar();
                 }
             }
             return false;
         }
 
+        if (actionMasked == ACTION_DOWN) {
+            YandexT9Diagnostics.recordBypass(
+                    YandexT9Diagnostics.BYPASS_NONE, "locale=" + layout.locale);
+        }
+
         syncLayoutIfNeeded(layout);
 
+        boolean consumed;
         switch (actionMasked) {
             case ACTION_DOWN:
-                return handleActionDown(layout, editor, pointerId, x, y, eventTimeMs);
+                consumed = handleActionDown(layout, editor, pointerId, x, y,
+                        rawDownTimeMs, eventTimeMs);
+                break;
             case ACTION_POINTER_DOWN:
-                return handleActionPointerDown(layout, editor, pointerId, x, y, eventTimeMs);
+                consumed = handleActionPointerDown(layout, editor, pointerId, x, y, eventTimeMs);
+                break;
             case ACTION_MOVE:
-                return handleActionMove(layout, pointerId, x, y, eventTimeMs);
+                consumed = handleActionMove(layout, pointerId, x, y, eventTimeMs);
+                break;
             case ACTION_UP:
-                return handleActionUp(layout, editor, x, y, eventTimeMs, true);
+                consumed = handleActionUp(layout, editor, x, y, eventTimeMs, true);
+                break;
             case ACTION_POINTER_UP:
                 if (pointerId != activePointerId) {
-                    return gestureConsumed;
+                    consumed = gestureConsumed;
+                } else {
+                    consumed = handleActionUp(layout, editor, x, y, eventTimeMs, false);
                 }
-                return handleActionUp(layout, editor, x, y, eventTimeMs, false);
+                break;
             case ACTION_CANCEL:
-                resetGestureAndTrail();
-                return false;
+                resetGestureAndTrail(true);
+                consumed = false;
+                break;
             default:
-                return gestureConsumed;
+                consumed = gestureConsumed;
+                break;
         }
+        if (consumed) {
+            YandexT9Diagnostics.recordTouchConsumed();
+        }
+        return consumed;
     }
 
     public void onCandidateClicked(int index, String candidateText, TextEditorPort editor) {
@@ -548,15 +733,26 @@ public final class YandexT9InputController {
     }
 
     private boolean handleActionDown(GboardKeyLayoutInspector.LayoutSnapshot layout,
-            TextEditorPort editor, int pointerId, float x, float y, long eventTimeMs) {
-        resetGestureAndTrail();
+            TextEditorPort editor, int pointerId, float x, float y,
+            long rawDownTimeMs, long eventTimeMs) {
+        // Keep cachedGestureLayout valid for the entire gesture (ACTION_DOWN -> MOVE -> UP).
+        resetGestureAndTrail(false);
         gestureActive = true;
         activePointerId = pointerId;
         downX = x;
         downY = y;
-        downTimeMs = eventTimeMs;
+        gestureDownTimeMs = rawDownTimeMs > 0L ? rawDownTimeMs : eventTimeMs;
+        pointerDownTimeMs = eventTimeMs;
         downKey = layout.findKeyAt(x, y);
         swipeStartedShifted = layout.shifted;
+
+        if (!layout.shifted && (downKey == null || downKey.kind != GboardKeyLayoutInspector.KeyKind.SHIFT)) {
+            synchronized (stateLock) {
+                userSingleShift = false;
+                userCapsLock = false;
+                shiftConsumedWhileLayoutShifted = false;
+            }
+        }
 
         if (downKey == null) {
             gestureDelegatedToStock = true;
@@ -565,6 +761,9 @@ public final class YandexT9InputController {
 
         switch (downKey.kind) {
             case LETTER:
+                synchronized (stateLock) {
+                    lastShiftTapTimeMs = 0L;
+                }
                 visitedLetterKeys.add(downKey);
                 swipePoints.add(new YandexT9ProtoModels.TouchPoint(
                         Math.round(x), Math.round(y), 0, pointerId));
@@ -572,12 +771,18 @@ public final class YandexT9InputController {
                 return false;
 
             case SPACE:
+                synchronized (stateLock) {
+                    lastShiftTapTimeMs = 0L;
+                }
                 if (getComposingWord().isEmpty()) {
                     gestureDelegatedToStock = true;
                 }
                 return false;
 
             case BACKSPACE:
+                synchronized (stateLock) {
+                    lastShiftTapTimeMs = 0L;
+                }
                 if (getComposingWord().isEmpty() && !canUndoLastAutocorrection(editor)) {
                     synchronized (stateLock) {
                         lastAutocorrection = null;
@@ -587,13 +792,35 @@ public final class YandexT9InputController {
                 return false;
 
             case SHIFT:
-                // Never clear composing state when user taps Shift; let stock handle Shift state.
+                // Track single-shot Shift vs double-tap Caps Lock; let stock handle Shift visuals.
+                synchronized (stateLock) {
+                    if (userCapsLock) {
+                        userCapsLock = false;
+                        userSingleShift = false;
+                        shiftConsumedWhileLayoutShifted = false;
+                        lastShiftTapTimeMs = 0L;
+                    } else if (lastShiftTapTimeMs > 0L
+                            && (eventTimeMs - lastShiftTapTimeMs) >= 0L
+                            && (eventTimeMs - lastShiftTapTimeMs) <= DOUBLE_TAP_SHIFT_MS) {
+                        userCapsLock = true;
+                        userSingleShift = false;
+                        shiftConsumedWhileLayoutShifted = false;
+                        lastShiftTapTimeMs = 0L;
+                    } else {
+                        userSingleShift = true;
+                        shiftConsumedWhileLayoutShifted = false;
+                        lastShiftTapTimeMs = eventTimeMs;
+                    }
+                }
                 gestureDelegatedToStock = true;
                 return false;
 
             case ENTER:
             case OTHER:
             default:
+                synchronized (stateLock) {
+                    lastShiftTapTimeMs = 0L;
+                }
                 finalizeComposingBeforeStockControlKey(editor);
                 gestureDelegatedToStock = true;
                 return false;
@@ -608,12 +835,12 @@ public final class YandexT9InputController {
         if (swiping) {
             return true;
         }
-        long elapsed = Math.max(0L, eventTimeMs - downTimeMs);
+        long elapsed = Math.max(0L, eventTimeMs - pointerDownTimeMs);
         if (downKey != null && downKey.kind == GboardKeyLayoutInspector.KeyKind.LETTER
                 && elapsed < longPressTimeoutMs) {
             // Fast two-thumb typing: complete first finger's tap and begin tracking second pointer.
             if (!gestureConsumed) {
-                ui.dispatchSyntheticCancel();
+                ui.dispatchSyntheticCancel(gestureDownTimeMs);
                 gestureConsumed = true;
             }
             handleLetterTap(downKey, downX, downY, eventTimeMs, layout, editor);
@@ -634,7 +861,8 @@ public final class YandexT9InputController {
         activePointerId = newPointerId;
         downX = newX;
         downY = newY;
-        downTimeMs = eventTimeMs;
+        // Preserve gestureDownTimeMs for synthetic ACTION_CANCEL; only update pointerDownTimeMs.
+        pointerDownTimeMs = eventTimeMs;
         downKey = secondKey;
         swiping = false;
         swipeStartedShifted = layout.shifted;
@@ -662,7 +890,7 @@ public final class YandexT9InputController {
             return gestureConsumed;
         }
 
-        long elapsed = Math.max(0L, eventTimeMs - downTimeMs);
+        long elapsed = Math.max(0L, eventTimeMs - pointerDownTimeMs);
         float dx = x - downX;
         float dy = y - downY;
         float dist = (float) Math.hypot(dx, dy);
@@ -670,6 +898,11 @@ public final class YandexT9InputController {
         if (downKey.kind == GboardKeyLayoutInspector.KeyKind.SPACE) {
             if (!gestureConsumed && (Math.abs(dx) > touchSlopPx || elapsed >= longPressTimeoutMs)) {
                 // Delegate to preserve Spacebar Cursor Trackpad and language switcher long-press.
+                synchronized (stateLock) {
+                    resetComposingStateLocked();
+                    lastAutocorrection = null;
+                }
+                ui.hideBar();
                 gestureDelegatedToStock = true;
             }
             return gestureConsumed;
@@ -719,7 +952,7 @@ public final class YandexT9InputController {
             swiping = true;
             if (!gestureConsumed) {
                 gestureConsumed = true;
-                ui.dispatchSyntheticCancel();
+                ui.dispatchSyntheticCancel(gestureDownTimeMs);
             }
             appendSwipePoint(x, y, elapsed, pointerId);
             ui.updateSwipeTrail(new ArrayList<>(swipePoints));
@@ -734,22 +967,23 @@ public final class YandexT9InputController {
         if (!gestureActive || gestureDelegatedToStock || downKey == null) {
             boolean consumed = !gestureDelegatedToStock && gestureConsumed;
             if (isFinalUp) {
-                resetGestureAndTrail();
+                resetGestureAndTrail(true);
             } else {
                 resetActivePointerOnly();
             }
             return consumed;
         }
 
-        long elapsed = Math.max(0L, eventTimeMs - downTimeMs);
+        long elapsed = Math.max(0L, eventTimeMs - pointerDownTimeMs);
         if (!gestureConsumed && elapsed >= longPressTimeoutMs) {
-            resetGestureAndTrail();
+            resetGestureAndTrail(true);
             return false;
         }
 
         GboardKeyLayoutInspector.KeyInfo key = downKey;
         boolean wasSwiping = swiping;
         boolean wasConsumed = gestureConsumed;
+        long cancelDownTime = gestureDownTimeMs;
         List<YandexT9ProtoModels.TouchPoint> collectedSwipe = wasSwiping
                 ? new ArrayList<>(swipePoints) : null;
         boolean shiftedAtStart = swipeStartedShifted;
@@ -766,7 +1000,7 @@ public final class YandexT9InputController {
         if (key.kind == GboardKeyLayoutInspector.KeyKind.LETTER) {
             finishPointerLifecycle(isFinalUp);
             if (!wasConsumed) {
-                ui.dispatchSyntheticCancel();
+                ui.dispatchSyntheticCancel(cancelDownTime);
             }
             handleLetterTap(key, x, y, eventTimeMs, layout, editor);
             return true;
@@ -782,7 +1016,7 @@ public final class YandexT9InputController {
                 return true;
             }
             if (!wasConsumed) {
-                ui.dispatchSyntheticCancel();
+                ui.dispatchSyntheticCancel(cancelDownTime);
             }
             handleSpaceTap(layout, editor);
             return true;
@@ -803,7 +1037,7 @@ public final class YandexT9InputController {
                 return true;
             }
             if (!wasConsumed) {
-                ui.dispatchSyntheticCancel();
+                ui.dispatchSyntheticCancel(cancelDownTime);
             }
             handleBackspaceTap(layout, editor, true);
             return true;
@@ -830,7 +1064,7 @@ public final class YandexT9InputController {
 
     private void finishPointerLifecycle(boolean isFinalUp) {
         if (isFinalUp) {
-            resetGestureAndTrail();
+            resetGestureAndTrail(true);
         } else {
             resetActivePointerOnly();
         }
@@ -880,12 +1114,12 @@ public final class YandexT9InputController {
     private void handleLetterTap(GboardKeyLayoutInspector.KeyInfo key, float x, float y,
             long eventTimeMs, GboardKeyLayoutInspector.LayoutSnapshot layout,
             TextEditorPort editor) {
-        String ch = key.primaryText;
-        if (ch == null || ch.isEmpty()) {
+        String rawCh = key.primaryText;
+        if (rawCh == null || rawCh.isEmpty()) {
             if (key.charCode <= 0) {
                 return;
             }
-            ch = new String(Character.toChars(key.charCode));
+            rawCh = new String(Character.toChars(key.charCode));
         }
 
         // If user just swiped a word and starts typing a new word without space, commit previous.
@@ -903,10 +1137,52 @@ public final class YandexT9InputController {
             engine.recordAcceptedWord(layout.locale, "", prevSwipedToCommit, prevWordForSwipe, true);
         }
 
+        boolean startingNewWord;
+        synchronized (stateLock) {
+            startingNewWord = composingWord.length() == 0;
+        }
+        boolean preStartOfSentence = false;
+        if (startingNewWord) {
+            ContextWindow preCtx = extractContext(
+                    safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), "");
+            preStartOfSentence = preCtx.startOfSentence;
+        }
+
         String typedNow;
         List<YandexT9ProtoModels.TouchPoint> tapPointsSnapshot;
         String pkgName;
+        int capMode;
         synchronized (stateLock) {
+            boolean layoutShifted = layout.shifted || key.uppercase;
+            boolean fieldCapChars = activeEditorField != null && activeEditorField.isCapCharacters();
+            boolean fieldCapWords = activeEditorField != null && activeEditorField.isCapWords();
+            boolean effectiveUppercase;
+
+            if (!layoutShifted) {
+                userSingleShift = false;
+                userCapsLock = false;
+                shiftConsumedWhileLayoutShifted = false;
+                effectiveUppercase = fieldCapChars;
+            } else if (userCapsLock || fieldCapChars) {
+                effectiveUppercase = true;
+            } else if (userSingleShift) {
+                effectiveUppercase = true;
+                userSingleShift = false;
+                shiftConsumedWhileLayoutShifted = true;
+            } else if (composingWord.length() == 0) {
+                if (!shiftConsumedWhileLayoutShifted || preStartOfSentence || fieldCapWords) {
+                    effectiveUppercase = true;
+                    shiftConsumedWhileLayoutShifted = true;
+                } else {
+                    effectiveUppercase = false;
+                }
+            } else {
+                // Single-shot shift (or auto-shift) already capitalized letter #1; lowercase 2nd+.
+                effectiveUppercase = false;
+            }
+
+            String ch = resolveCasedLetter(rawCh, key.charCode, effectiveUppercase);
+
             if (composingWord.length() == 0) {
                 composingStartTimeMs = eventTimeMs;
                 composingTapPoints.clear();
@@ -923,6 +1199,8 @@ public final class YandexT9InputController {
             typedNow = composingWord.toString();
             tapPointsSnapshot = new ArrayList<>(composingTapPoints);
             pkgName = activeEditorField != null ? activeEditorField.packageName : "";
+            capMode = computeCapMode(typedNow, userCapsLock || fieldCapChars);
+            lastComposingEditMonotonicMs = monotonicClock.nowMs();
         }
 
         editor.setComposingText(typedNow, 1);
@@ -931,7 +1209,7 @@ public final class YandexT9InputController {
                 safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), typedNow);
         YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                 layout.locale, typedNow, tapPointsSnapshot, ctx.prevWords,
-                ctx.startOfSentence, ctx.fullContext, pkgName, false);
+                ctx.startOfSentence, ctx.fullContext, pkgName, false, capMode);
 
         boolean willAutocorrect;
         synchronized (stateLock) {
@@ -980,9 +1258,27 @@ public final class YandexT9InputController {
         ContextWindow ctx = extractContext(beforeCursor, "");
         String pkgName = activeEditorField != null ? activeEditorField.packageName : "";
 
+        int swipeCapMode;
+        synchronized (stateLock) {
+            boolean fieldCapChars = activeEditorField != null && activeEditorField.isCapCharacters();
+            boolean fieldCapWords = activeEditorField != null && activeEditorField.isCapWords();
+            if (!shiftedAtStart) {
+                swipeCapMode = fieldCapChars ? CAP_MODE_ALL_CAPS : CAP_MODE_LOWER;
+            } else if (userCapsLock || fieldCapChars) {
+                swipeCapMode = CAP_MODE_ALL_CAPS;
+            } else if (userSingleShift || !shiftConsumedWhileLayoutShifted
+                    || ctx.startOfSentence || fieldCapWords) {
+                swipeCapMode = CAP_MODE_FIRST_UPPER;
+                userSingleShift = false;
+                shiftConsumedWhileLayoutShifted = true;
+            } else {
+                swipeCapMode = CAP_MODE_LOWER;
+            }
+        }
+
         YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                 layout.locale, "", points, ctx.prevWords,
-                ctx.startOfSentence, ctx.fullContext, pkgName, true);
+                ctx.startOfSentence, ctx.fullContext, pkgName, true, swipeCapMode);
 
         if (result.suggestions.isEmpty()) {
             ui.hideBar();
@@ -993,10 +1289,15 @@ public final class YandexT9InputController {
         if (topWord == null || topWord.isEmpty()) {
             return;
         }
-        if (shiftedAtStart) {
+        if (swipeCapMode == CAP_MODE_ALL_CAPS) {
+            topWord = topWord.toUpperCase(java.util.Locale.ROOT);
+        } else if (swipeCapMode == CAP_MODE_FIRST_UPPER) {
             topWord = capitalizeFirstCodePoint(topWord);
         }
 
+        synchronized (stateLock) {
+            lastComposingEditMonotonicMs = monotonicClock.nowMs();
+        }
         editor.beginBatchEdit();
         try {
             if (needsLeadingSpaceBeforeWord(beforeCursor)) {
@@ -1015,6 +1316,7 @@ public final class YandexT9InputController {
             suppressAutocorrectForCurrentWord = false;
             lastResult = result;
             lastPrevWord = ctx.lastPrevWord();
+            lastComposingEditMonotonicMs = monotonicClock.nowMs();
         }
 
         ui.showCandidates(result.suggestions, false, null, null);
@@ -1083,6 +1385,7 @@ public final class YandexT9InputController {
                 }
 
                 String pkgName;
+                int capMode;
                 synchronized (stateLock) {
                     lastAutocorrection = null;
                     composingWord.setLength(0);
@@ -1091,6 +1394,8 @@ public final class YandexT9InputController {
                     composingWasSwipe = false;
                     suppressAutocorrectForCurrentWord = true;
                     pkgName = activeEditorField != null ? activeEditorField.packageName : "";
+                    capMode = computeCapMode(undo.rawWord, userCapsLock);
+                    lastComposingEditMonotonicMs = monotonicClock.nowMs();
                 }
 
                 ContextWindow ctx = extractContext(
@@ -1098,7 +1403,8 @@ public final class YandexT9InputController {
                 YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                         layout.locale, undo.rawWord,
                         Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
-                        ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false);
+                        ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false,
+                        capMode);
                 synchronized (stateLock) {
                     lastResult = result;
                     lastPrevWord = ctx.lastPrevWord();
@@ -1153,12 +1459,17 @@ public final class YandexT9InputController {
             editor.finishComposingText();
             refreshNextWordPredictions(layout.locale, pkgName, editor);
         } else {
+            int capMode;
+            synchronized (stateLock) {
+                capMode = computeCapMode(remaining, userCapsLock);
+                lastComposingEditMonotonicMs = monotonicClock.nowMs();
+            }
             editor.setComposingText(remaining, 1);
             ContextWindow ctx = extractContext(
                     safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), remaining);
             YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                     layout.locale, remaining, tapPointsSnapshot,
-                    ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false);
+                    ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false, capMode);
             boolean willAutocorrect;
             synchronized (stateLock) {
                 lastResult = result;
@@ -1191,9 +1502,20 @@ public final class YandexT9InputController {
     private void refreshNextWordPredictions(String locale, String pkgName, TextEditorPort editor) {
         ContextWindow ctx = extractContext(
                 safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), "");
+        int nextCapMode;
+        synchronized (stateLock) {
+            boolean fieldCapChars = activeEditorField != null && activeEditorField.isCapCharacters();
+            if (userCapsLock || fieldCapChars) {
+                nextCapMode = CAP_MODE_ALL_CAPS;
+            } else if (ctx.startOfSentence) {
+                nextCapMode = CAP_MODE_FIRST_UPPER;
+            } else {
+                nextCapMode = CAP_MODE_LOWER;
+            }
+        }
         YandexT9ProtoModels.SuggestionsResult nextResult = safeQuerySuggestions(
                 locale, "", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
-                ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false);
+                ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false, nextCapMode);
 
         String neuroOrig;
         String neuroCorr;
@@ -1279,13 +1601,15 @@ public final class YandexT9InputController {
     private YandexT9ProtoModels.SuggestionsResult safeQuerySuggestions(
             String locale, String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
             List<String> prevWords, boolean startOfSentence, String fullContext,
-            String packageName, boolean isSwipe) {
+            String packageName, boolean isSwipe, int capitalizationMode) {
         if (engine == null) {
             return YandexT9ProtoModels.SuggestionsResult.empty();
         }
+        boolean autocorrectEnabled = settings.isAutocorrectEnabled()
+                && !suppressAutocorrectForCurrentWord;
         YandexT9ProtoModels.SuggestionsResult res = engine.querySuggestions(
                 locale, typedInput, points, prevWords, startOfSentence,
-                fullContext, packageName, isSwipe);
+                fullContext, packageName, isSwipe, capitalizationMode, autocorrectEnabled);
         return res != null ? res : YandexT9ProtoModels.SuggestionsResult.empty();
     }
 
@@ -1307,14 +1631,14 @@ public final class YandexT9InputController {
                 rx, ry, (int) Math.min(Integer.MAX_VALUE, elapsedMs), pointerId));
     }
 
-    private void resetGestureAndTrail() {
+    private void resetGestureAndTrail(boolean clearLayoutCache) {
         synchronized (stateLock) {
-            resetGestureStateLocked();
+            resetGestureStateLocked(clearLayoutCache);
         }
         ui.clearSwipeTrail();
     }
 
-    private void resetGestureStateLocked() {
+    private void resetGestureStateLocked(boolean clearLayoutCache) {
         gestureActive = false;
         activePointerId = -1;
         downKey = null;
@@ -1324,7 +1648,16 @@ public final class YandexT9InputController {
         swipeStartedShifted = false;
         swipePoints.clear();
         visitedLetterKeys.clear();
-        cachedGestureLayout = null;
+        if (clearLayoutCache) {
+            cachedGestureLayout = null;
+        }
+    }
+
+    private void resetShiftStateLocked() {
+        userSingleShift = false;
+        userCapsLock = false;
+        shiftConsumedWhileLayoutShifted = false;
+        lastShiftTapTimeMs = 0L;
     }
 
     private void resetComposingStateLocked() {
@@ -1332,9 +1665,91 @@ public final class YandexT9InputController {
         composingTapPoints.clear();
         composingWasSwipe = false;
         suppressAutocorrectForCurrentWord = false;
+        lastComposingEditMonotonicMs = 0L;
         lastResult = YandexT9ProtoModels.SuggestionsResult.empty();
         pendingNeuroOriginal = null;
         pendingNeuroCorrected = null;
+    }
+
+    private static boolean isStaleComposingPrefix(String beforeStr, String currentComposing) {
+        if (beforeStr == null || beforeStr.isEmpty()
+                || currentComposing == null || currentComposing.length() <= 1) {
+            return false;
+        }
+        if (beforeStr.length() < currentComposing.length()
+                && currentComposing.startsWith(beforeStr)) {
+            return true;
+        }
+        int tailStart = beforeStr.length();
+        while (tailStart > 0) {
+            int cp = beforeStr.codePointBefore(tailStart);
+            if (!Character.isLetterOrDigit(cp) && cp != '\'' && cp != '-') {
+                break;
+            }
+            tailStart -= Character.charCount(cp);
+        }
+        if (tailStart < beforeStr.length()) {
+            String trailingToken = beforeStr.substring(tailStart);
+            return !trailingToken.isEmpty()
+                    && trailingToken.length() < currentComposing.length()
+                    && currentComposing.startsWith(trailingToken);
+        }
+        return false;
+    }
+
+    private static String resolveCasedLetter(String rawCh, int lowerCharCode, boolean uppercase) {
+        if (uppercase) {
+            int cp = rawCh.codePointAt(0);
+            if (Character.isUpperCase(cp)) {
+                return rawCh;
+            }
+            return new String(Character.toChars(Character.toUpperCase(cp)));
+        }
+        if (lowerCharCode > 0) {
+            return new String(Character.toChars(Character.toLowerCase(lowerCharCode)));
+        }
+        int cp = rawCh.codePointAt(0);
+        return new String(Character.toChars(Character.toLowerCase(cp)));
+    }
+
+    static int computeCapMode(String word, boolean capsLockActive) {
+        if (capsLockActive) {
+            return CAP_MODE_ALL_CAPS;
+        }
+        if (word == null || word.isEmpty()) {
+            return CAP_MODE_LOWER;
+        }
+        int letterCount = 0;
+        int upperCount = 0;
+        boolean firstLetterUpper = false;
+        for (int i = 0; i < word.length(); ) {
+            int cp = word.codePointAt(i);
+            if (Character.isLetter(cp)) {
+                boolean upper = Character.isUpperCase(cp);
+                if (letterCount == 0) {
+                    firstLetterUpper = upper;
+                }
+                letterCount++;
+                if (upper) {
+                    upperCount++;
+                }
+            }
+            i += Character.charCount(cp);
+        }
+        if (letterCount >= 2 && upperCount == letterCount) {
+            return CAP_MODE_ALL_CAPS;
+        }
+        if (firstLetterUpper) {
+            return CAP_MODE_FIRST_UPPER;
+        }
+        return CAP_MODE_LOWER;
+    }
+
+    private static String describeEditorField(EditorFieldInfo field) {
+        if (field == null) {
+            return "null_editor";
+        }
+        return field.packageName + " inputType=0x" + Integer.toHexString(field.inputType);
     }
 
     private void clearPendingNeuro() {
@@ -1351,7 +1766,8 @@ public final class YandexT9InputController {
         try {
             CharSequence seq = editor.getTextBeforeCursor(maxChars);
             return seq != null ? seq : "";
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            YandexT9Diagnostics.recordError("editor.getTextBeforeCursor", t);
             return "";
         }
     }
@@ -1475,6 +1891,11 @@ public final class YandexT9InputController {
             }
 
             @Override
+            public boolean isNativeLoaded() {
+                return YandexNativeLibraryLoader.isT9Loaded();
+            }
+
+            @Override
             public void updateKeyboardLayout(String locale, String layoutId, int width, int height,
                     int mostCommonKeyWidth, int mostCommonKeyHeight,
                     List<YandexT9ProtoModels.KeyRect> keys) {
@@ -1488,12 +1909,14 @@ public final class YandexT9InputController {
             public YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
                     String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
                     List<String> prevWords, boolean startOfSentence, String fullContext,
-                    String packageName, boolean isSwipe) {
+                    String packageName, boolean isSwipe,
+                    int capitalizationMode, boolean autocorrectEnabled) {
                 if (engine == null) {
                     return YandexT9ProtoModels.SuggestionsResult.empty();
                 }
                 return engine.querySuggestions(locale, typedInput, points, prevWords,
-                        startOfSentence, fullContext, packageName, isSwipe);
+                        startOfSentence, fullContext, packageName, isSwipe,
+                        capitalizationMode, autocorrectEnabled);
             }
 
             @Override
@@ -1563,6 +1986,12 @@ public final class YandexT9InputController {
             public boolean isCoreEngineReady() {
                 return appContext != null
                         && YandexT9AssetManager.getInstance(appContext).isCoreEngineReady();
+            }
+
+            @Override
+            public boolean isLanguageDownloaded(String locale) {
+                return appContext != null
+                        && YandexT9AssetManager.getInstance(appContext).isLanguageDownloaded(locale);
             }
 
             @Override
@@ -1671,9 +2100,14 @@ public final class YandexT9InputController {
             layout = cachedGestureLayout;
         }
         if (layout == null) {
+            if (actionMasked == MotionEvent.ACTION_DOWN) {
+                YandexT9Diagnostics.recordBypass(
+                        YandexT9Diagnostics.BYPASS_NO_LAYOUT, "inspect_returned_null");
+                resetGestureAndTrail(true);
+            }
             return false;
         }
-        return onTouchEvent(layout, wrapInputConnection(ic), actionMasked, pointerId,
-                x, y, event.getEventTime());
+        return onTouchEventInternal(layout, wrapInputConnection(ic), actionMasked, pointerId,
+                x, y, event.getDownTime(), event.getEventTime());
     }
 }

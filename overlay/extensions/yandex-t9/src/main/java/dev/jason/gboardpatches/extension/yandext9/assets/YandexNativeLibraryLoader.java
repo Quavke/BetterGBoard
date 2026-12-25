@@ -7,6 +7,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
+
 /**
  * Thread-safe, Android 14+ Dynamic Code Loading compliant loader for downloaded {@code arm64-v8a}
  * native libraries ({@code libjni_ykeyboard3.so} for T9 and the 5-library {@code llama.cpp} chain
@@ -71,19 +73,52 @@ public final class YandexNativeLibraryLoader {
     }
 
     public static synchronized void loadT9(File nativeDir) {
+        String dirPath = nativeDir != null ? nativeDir.getAbsolutePath() : "null";
         if (t9Loaded) {
+            YandexT9Diagnostics.recordNativeLoad(true, dirPath, "");
             return;
         }
-        loadLibrariesInOrder(nativeDir, T9_LOAD_ORDER, Build.SUPPORTED_ABIS, SYSTEM_LOADER);
-        t9Loaded = true;
+        try {
+            loadLibrariesInOrder(nativeDir, T9_LOAD_ORDER, Build.SUPPORTED_ABIS, SYSTEM_LOADER);
+            t9Loaded = true;
+            YandexT9Diagnostics.recordNativeLoad(true, dirPath, "");
+        } catch (Throwable t) {
+            String detail = formatLoadError(nativeDir, T9_LOAD_ORDER, t);
+            YandexT9Diagnostics.recordNativeLoad(false, dirPath, detail);
+            YandexT9Diagnostics.recordError("loadT9", t);
+            throw t;
+        }
     }
 
     public static synchronized void loadNeurocorrect(File nativeDir) {
         if (neurocorrectLoaded) {
             return;
         }
-        loadLibrariesInOrder(nativeDir, NEUROCORRECT_LOAD_ORDER, Build.SUPPORTED_ABIS, SYSTEM_LOADER);
-        neurocorrectLoaded = true;
+        try {
+            loadLibrariesInOrder(nativeDir, NEUROCORRECT_LOAD_ORDER, Build.SUPPORTED_ABIS, SYSTEM_LOADER);
+            neurocorrectLoaded = true;
+        } catch (Throwable t) {
+            YandexT9Diagnostics.recordError("loadNeurocorrect", t);
+            throw t;
+        }
+    }
+
+    private static String formatLoadError(File nativeDir, List<String> filenames, Throwable t) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(t.getClass().getSimpleName());
+        String msg = t.getMessage();
+        if (msg != null && !msg.isEmpty()) {
+            sb.append(": ").append(msg);
+        }
+        if (nativeDir != null && filenames != null && !filenames.isEmpty()) {
+            File first = new File(nativeDir, filenames.get(0));
+            sb.append(" [").append(filenames.get(0))
+                    .append(" exists=").append(first.isFile())
+                    .append(" len=").append(first.isFile() ? first.length() : 0L)
+                    .append(" canWrite=").append(first.canWrite())
+                    .append(']');
+        }
+        return sb.toString();
     }
 
     static void loadLibrariesInOrder(

@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexNativeLibraryLoader;
 import dev.jason.gboardpatches.extension.yandext9.assets.YandexT9AssetManager;
+import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import ru.yandex.androidkeyboard.llama.CompletionResult;
 import ru.yandex.androidkeyboard.llama.NativeBridge;
 
@@ -29,15 +30,44 @@ public final class YandexNeurocorrectEngine {
     public static final float MIN_TOKEN_PROB = 0.387f;
     public static final float FORCE_PROB = 0.929f;
 
+    static final int CONTEXT_SIZE = 256;
+    static final boolean ENABLE_KV_CACHE_QUANTIZATION = true;
+    static final int THREAD_MODE = 3;
+    static final int THREADS_FIXED = 2;
+    static final String PROMPT_PREFIX_FIX = " fix [SEP] ";
+    static final String PROMPT_PREFIX_LA = " la [SEP] ";
+    static final String PROMPT_SUFFIX = " [SEP]";
+
     private static final long MIN_AVAILABLE_RAM_BYTES = 350L * 1024L * 1024L;
     private static final long MIN_TOTAL_RAM_BYTES = 3L * 1024L * 1024L * 1024L;
-    private static final int CONTEXT_SIZE = 512;
     private static final int MAX_GENERATION_TOKENS = 256;
+    private static final long MAX_INFERENCE_NANOS = 5_000_000_000L;
     private static final int MAX_INPUT_CHARS = 384;
-    private static final String PROMPT_DELIMITER = "<|>";
 
     public interface Callback {
         void onResult(String originalSentence, String correctedSentence, float confidence);
+    }
+
+    interface DecoderOps {
+        int completionInit(String prompt, int maxLen);
+
+        CompletionResult completionLoop(int maxLen, NativeBridge.Companion.IntVar ncur);
+
+        boolean isDone();
+    }
+
+    interface CancelCheck {
+        boolean isCancelled();
+    }
+
+    static final class DecodeOutcome {
+        final String corrected;
+        final float minProb;
+
+        DecodeOutcome(String corrected, float minProb) {
+            this.corrected = corrected;
+            this.minProb = minProb;
+        }
     }
 
     private static volatile YandexNeurocorrectEngine instance;
@@ -68,6 +98,7 @@ public final class YandexNeurocorrectEngine {
                     @Override
                     public void uncaughtException(Thread t, Throwable e) {
                         safeLogWarn("Uncaught exception in Llm-RunLoop: " + e.getMessage());
+                        YandexT9Diagnostics.recordError("neurocorrect", e);
                     }
                 });
                 return thread;
@@ -102,12 +133,22 @@ public final class YandexNeurocorrectEngine {
             return assetManager != null
                     && assetManager.isNeurocorrectReady()
                     && hasSufficientRam();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            safeLogWarn("isAvailable failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
             return false;
         }
     }
 
     public void requestCorrectionAsync(String sentence, final Callback callback) {
+        requestCorrectionAsync(sentence, true, callback);
+    }
+
+    public void requestCorrectionAsync(
+            String sentence,
+            final boolean fixPunctuation,
+            final Callback callback
+    ) {
         try {
             if (sentence == null || callback == null) {
                 return;
@@ -123,11 +164,12 @@ public final class YandexNeurocorrectEngine {
             executor.execute(new Runnable() {
                 @Override
                 public void run() {
-                    runCorrectionOnWorker(trimmed, generation, callback);
+                    runCorrectionOnWorker(trimmed, fixPunctuation, generation, callback);
                 }
             });
         } catch (Throwable t) {
             safeLogWarn("requestCorrectionAsync failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
         }
     }
 
@@ -142,10 +184,112 @@ public final class YandexNeurocorrectEngine {
             });
         } catch (Throwable t) {
             safeLogWarn("unloadAsync failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
         }
     }
 
-    private void runCorrectionOnWorker(String sentence, long generation, Callback callback) {
+    static String buildPrompt(String sentence, boolean fixPunctuation) {
+        if (sentence == null) {
+            return "";
+        }
+        String trimmed = sentence.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        return (fixPunctuation ? PROMPT_PREFIX_FIX : PROMPT_PREFIX_LA) + trimmed + PROMPT_SUFFIX;
+    }
+
+    static DecodeOutcome decodeWithOps(
+            String sentence,
+            boolean fixPunctuation,
+            DecoderOps ops,
+            CancelCheck cancelCheck
+    ) {
+        if (sentence == null || ops == null) {
+            return null;
+        }
+        String trimmed = sentence.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_INPUT_CHARS) {
+            return null;
+        }
+        String prompt = buildPrompt(trimmed, fixPunctuation);
+        int maxLen = CONTEXT_SIZE - 1;
+        int maxOutputChars = trimmed.length() * 2 + 64;
+        int minOutputChars = Math.max(1, trimmed.length() / 2);
+
+        int initCur = ops.completionInit(prompt, maxLen);
+        if (initCur <= 0 || initCur >= maxLen) {
+            return null;
+        }
+        NativeBridge.Companion.IntVar ncur = new NativeBridge.Companion.IntVar(initCur);
+        StringBuilder output = new StringBuilder(trimmed.length() + 16);
+        float minProb = Float.MAX_VALUE;
+        boolean aborted = false;
+        long startNanos = System.nanoTime();
+
+        while (!ops.isDone()) {
+            if (cancelCheck != null && cancelCheck.isCancelled()) {
+                aborted = true;
+                break;
+            }
+            if (ncur.getValue() >= maxLen || (ncur.getValue() - initCur) >= MAX_GENERATION_TOKENS) {
+                aborted = true;
+                break;
+            }
+            if ((System.nanoTime() - startNanos) > MAX_INFERENCE_NANOS) {
+                aborted = true;
+                break;
+            }
+            CompletionResult step = ops.completionLoop(maxLen, ncur);
+            if (step == null) {
+                aborted = true;
+                break;
+            }
+            // Include every step's probability — including EOG — before exiting on done.
+            float tokenProb = step.getProb();
+            minProb = Math.min(minProb, tokenProb);
+            if (minProb < MIN_TOKEN_PROB) {
+                aborted = true;
+                break;
+            }
+            String piece = step.getText();
+            if (ops.isDone() && (piece == null || piece.isEmpty())) {
+                break;
+            }
+            if (piece != null && !piece.isEmpty()) {
+                output.append(piece);
+                if (output.length() > maxOutputChars) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+
+        if (aborted || !ops.isDone()) {
+            return null;
+        }
+        if (cancelCheck != null && cancelCheck.isCancelled()) {
+            return null;
+        }
+        String corrected = output.toString().trim();
+        if (corrected.isEmpty() || corrected.equals(trimmed)) {
+            return null;
+        }
+        if (corrected.length() < minOutputChars || corrected.length() > maxOutputChars) {
+            return null;
+        }
+        if (minProb == Float.MAX_VALUE || minProb < MIN_TOKEN_PROB) {
+            return null;
+        }
+        return new DecodeOutcome(corrected, minProb);
+    }
+
+    private void runCorrectionOnWorker(
+            String sentence,
+            boolean fixPunctuation,
+            final long generation,
+            Callback callback
+    ) {
         if (requestGeneration.get() != generation) {
             return;
         }
@@ -161,103 +305,60 @@ public final class YandexNeurocorrectEngine {
                 return;
             }
 
-            // Verified prompt delimiter '<|>' used by Yandex 90M_rc_v3_punct-Space GGUF.
-            String prompt = sentence + PROMPT_DELIMITER;
-            int maxLen = CONTEXT_SIZE - 1;
-            int maxOutputChars = sentence.length() * 2 + 64;
-
             bridge.kv_cache_clear(contextPtr);
             try {
-                int initCur = bridge.completion_init(contextPtr, batchPtr, vocabPtr, prompt, maxLen);
-                if (initCur <= 0 || initCur >= maxLen) {
-                    return;
-                }
-                NativeBridge.Companion.IntVar ncur = new NativeBridge.Companion.IntVar(initCur);
-                StringBuilder output = new StringBuilder(sentence.length() + 16);
-                float minProb = Float.MAX_VALUE;
-                boolean aborted = false;
-                boolean reachedDelimiter = false;
+                DecoderOps ops = new DecoderOps() {
+                    @Override
+                    public int completionInit(String prompt, int maxLen) {
+                        return bridge.completion_init(contextPtr, batchPtr, vocabPtr, prompt, maxLen);
+                    }
 
-                while (!bridge.is_done()) {
-                    if (requestGeneration.get() != generation) {
-                        aborted = true;
-                        break;
+                    @Override
+                    public CompletionResult completionLoop(int maxLen, NativeBridge.Companion.IntVar ncur) {
+                        return bridge.completion_loop(
+                                contextPtr,
+                                batchPtr,
+                                vocabPtr,
+                                samplerPtr,
+                                maxLen,
+                                ncur
+                        );
                     }
-                    if (ncur.getValue() >= maxLen || (ncur.getValue() - initCur) >= MAX_GENERATION_TOKENS) {
-                        aborted = true;
-                        break;
-                    }
-                    CompletionResult step = bridge.completion_loop(
-                            contextPtr,
-                            batchPtr,
-                            vocabPtr,
-                            samplerPtr,
-                            maxLen,
-                            ncur
-                    );
-                    if (step == null) {
-                        break;
-                    }
-                    String piece = step.getText();
-                    if (bridge.is_done() && (piece == null || piece.isEmpty())) {
-                        break;
-                    }
-                    float tokenProb = step.getProb();
-                    minProb = Math.min(minProb, tokenProb);
-                    if (minProb < MIN_TOKEN_PROB) {
-                        aborted = true;
-                        break;
-                    }
-                    if (piece != null && !piece.isEmpty()) {
-                        output.append(piece);
-                        if (output.indexOf(PROMPT_DELIMITER) >= 0) {
-                            reachedDelimiter = true;
-                            break;
-                        }
-                        if (output.length() > maxOutputChars) {
-                            aborted = true;
-                            break;
-                        }
-                    }
-                }
 
-                if (!aborted && !reachedDelimiter
-                        && (ncur.getValue() >= maxLen
-                        || (ncur.getValue() - initCur) >= MAX_GENERATION_TOKENS)) {
-                    aborted = true;
-                }
-
-                if (aborted || requestGeneration.get() != generation) {
-                    return;
-                }
-                String rawCorrected = output.toString();
-                int delimIdx = rawCorrected.indexOf(PROMPT_DELIMITER);
-                if (delimIdx >= 0) {
-                    rawCorrected = rawCorrected.substring(0, delimIdx);
-                }
-                String corrected = rawCorrected.trim();
-                if (corrected.isEmpty() || corrected.equals(sentence)) {
-                    return;
-                }
-                if (minProb == Float.MAX_VALUE || minProb < MIN_TOKEN_PROB) {
+                    @Override
+                    public boolean isDone() {
+                        return bridge.is_done();
+                    }
+                };
+                CancelCheck cancelCheck = new CancelCheck() {
+                    @Override
+                    public boolean isCancelled() {
+                        return requestGeneration.get() != generation;
+                    }
+                };
+                DecodeOutcome outcome = decodeWithOps(sentence, fixPunctuation, ops, cancelCheck);
+                if (outcome == null || requestGeneration.get() != generation) {
                     return;
                 }
                 try {
-                    callback.onResult(sentence, corrected, minProb);
+                    callback.onResult(sentence, outcome.corrected, outcome.minProb);
                 } catch (Throwable callbackError) {
                     safeLogWarn("Neurocorrect callback threw: " + callbackError.getMessage());
+                    YandexT9Diagnostics.recordError("neurocorrect", callbackError);
                 }
             } finally {
                 if (bridge != null && contextPtr != 0L) {
                     try {
                         bridge.kv_cache_clear(contextPtr);
-                    } catch (Throwable ignored) {
-                        // Best-effort KV cache reset.
+                    } catch (Throwable t) {
+                        safeLogWarn("Neurocorrect kv_cache_clear failed: " + t.getMessage());
+                        YandexT9Diagnostics.recordError("neurocorrect", t);
                     }
                 }
             }
         } catch (Throwable t) {
             safeLogWarn("Neurocorrect inference failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
         }
     }
 
@@ -289,7 +390,13 @@ public final class YandexNeurocorrectEngine {
                 freeNativeHandlesOnWorker();
                 return false;
             }
-            contextPtr = bridge.new_context(modelPtr, CONTEXT_SIZE, false, 1, 0);
+            contextPtr = bridge.new_context(
+                    modelPtr,
+                    CONTEXT_SIZE,
+                    ENABLE_KV_CACHE_QUANTIZATION,
+                    THREAD_MODE,
+                    THREADS_FIXED
+            );
             if (contextPtr == 0L) {
                 freeNativeHandlesOnWorker();
                 return false;
@@ -312,6 +419,7 @@ public final class YandexNeurocorrectEngine {
             return true;
         } catch (Throwable t) {
             safeLogWarn("Failed to load neurocorrect model: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
             freeNativeHandlesOnWorker();
             return false;
         }
@@ -329,24 +437,27 @@ public final class YandexNeurocorrectEngine {
         if (samplerPtr != 0L) {
             try {
                 bridge.free_sampler(samplerPtr);
-            } catch (Throwable ignored) {
-                // Ignore native teardown error.
+            } catch (Throwable t) {
+                safeLogWarn("free_sampler failed: " + t.getMessage());
+                YandexT9Diagnostics.recordError("neurocorrect", t);
             }
             samplerPtr = 0L;
         }
         if (batchPtr != 0L) {
             try {
                 bridge.free_batch(batchPtr);
-            } catch (Throwable ignored) {
-                // Ignore native teardown error.
+            } catch (Throwable t) {
+                safeLogWarn("free_batch failed: " + t.getMessage());
+                YandexT9Diagnostics.recordError("neurocorrect", t);
             }
             batchPtr = 0L;
         }
         if (contextPtr != 0L) {
             try {
                 bridge.free_context(contextPtr);
-            } catch (Throwable ignored) {
-                // Ignore native teardown error.
+            } catch (Throwable t) {
+                safeLogWarn("free_context failed: " + t.getMessage());
+                YandexT9Diagnostics.recordError("neurocorrect", t);
             }
             contextPtr = 0L;
         }
@@ -354,8 +465,9 @@ public final class YandexNeurocorrectEngine {
         if (modelPtr != 0L) {
             try {
                 bridge.free_model(modelPtr);
-            } catch (Throwable ignored) {
-                // Ignore native teardown error.
+            } catch (Throwable t) {
+                safeLogWarn("free_model failed: " + t.getMessage());
+                YandexT9Diagnostics.recordError("neurocorrect", t);
             }
             modelPtr = 0L;
         }
@@ -374,7 +486,9 @@ public final class YandexNeurocorrectEngine {
             am.getMemoryInfo(memInfo);
             return memInfo.availMem >= MIN_AVAILABLE_RAM_BYTES
                     && memInfo.totalMem >= MIN_TOTAL_RAM_BYTES;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            safeLogWarn("hasSufficientRam failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("neurocorrect", t);
             return false;
         }
     }
