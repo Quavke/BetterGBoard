@@ -74,7 +74,7 @@ public class YandexT9EngineSessionTest {
                 fakeOps.releasedProximityHandles
         );
 
-        // Query suggestions: must send BOTH ru and en DT_MAIN dictionary sessions!
+        // Query suggestions: primary query must isolate ONLY active ru DT_MAIN session (never leak en!)
         fakeOps.nextSuggestionsResponse = YandexT9ProtoModels.encodeGetSuggestionsResult(
                 new YandexT9ProtoModels.SuggestionsResult(
                         Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
@@ -90,8 +90,8 @@ public class YandexT9EngineSessionTest {
                 new YandexT9ProtoModels.TouchPoint(150, 60, 40, 0)
         );
         YandexT9ProtoModels.SuggestionsResult result = engine.querySuggestions(
-                "ru", "ghbdtn", points, Collections.singletonList("всем"),
-                false, "всем ghbdtn", "org.telegram.messenger", false
+                "ru", "прив", points, Collections.singletonList("всем"),
+                false, "всем прив", "org.telegram.messenger", false
         );
 
         assertTrue(result.willAutocorrect);
@@ -134,16 +134,26 @@ public class YandexT9EngineSessionTest {
             }
         }
 
-        assertEquals(2, sentHandles.size());
+        assertEquals(1, sentHandles.size());
         assertEquals(
-                Arrays.asList(YandexT9ProtoModels.DT_MAIN, YandexT9ProtoModels.DT_MAIN),
+                Collections.singletonList(YandexT9ProtoModels.DT_MAIN),
                 sentTypes
         );
         assertEquals(fakeOps.createdProximityHandles.get(1).longValue(), sentProx);
-        assertEquals("ghbdtn", sentInput);
+        assertEquals("прив", sentInput);
+
+        // Next-word query ("") must also query ONLY active dictionary session (zero RU/EN pollution!)
+        int queriesBeforeNextWord = fakeOps.suggestionsCalls;
+        engine.querySuggestions(
+                "ru", "", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.singletonList("привет"), false, "привет ",
+                "org.telegram.messenger", false
+        );
+        assertEquals(queriesBeforeNextWord + 1, fakeOps.suggestionsCalls);
+        assertEquals(1, countSessionHandles(fakeOps.lastSuggestionsRequest));
 
         // Record accepted word: failed empty-byte TResult{Success=false} must keep dirty=true for retry
-        engine.recordAcceptedWord("ru", "ghbdtn", "привет", "всем", false);
+        engine.recordAcceptedWord("ru", "прив", "привет", "всем", false);
         assertEquals(1, fakeOps.personalPatchCalls);
         fakeOps.savePersonalReturnsSuccess = false;
         engine.savePersonalDictionariesAsync();
@@ -487,10 +497,121 @@ public class YandexT9EngineSessionTest {
         assertTrue(report.contains("привет"));
         assertTrue(report.contains("ac=true"));
 
-        // Self-test created 2 temp proximity handles and released ONLY those 2, never the live handle
-        assertEquals(3, fakeOps.createdProximityHandles.size());
-        assertEquals(2, fakeOps.releasedProximityHandles.size());
+        // Self-test created 4 temp proximity handles (ru, en, ru->en, en->ru) and released ALL 4,
+        // never releasing or clobbering the live handle.
+        assertEquals(5, fakeOps.createdProximityHandles.size());
+        assertEquals(4, fakeOps.releasedProximityHandles.size());
         assertFalse(fakeOps.releasedProximityHandles.contains(liveHandle));
+    }
+
+    @Test
+    public void crossLayoutFallbackPromotesWrongLayoutWordsRespectsPrefixGuardAndReleasesCompanionProximity()
+            throws Exception {
+        TestFixture fixture = createFixture(true, true, true);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+        List<YandexT9ProtoModels.KeyRect> ruKeys = YandexT9Engine.buildSyntheticRussianKeys();
+        List<YandexT9ProtoModels.KeyRect> enKeys = YandexT9Engine.buildSyntheticEnglishKeys();
+        engine.updateKeyboardLayout("ru", "ru_std", 1080, 720, 90, 140, ruKeys);
+        engine.updateKeyboardLayout("en", "en_std", 1080, 720, 108, 140, enKeys);
+        assertEquals("Companion proximity must be created lazily, not eagerly",
+                2, fakeOps.createdProximityHandles.size());
+
+        // Route native responses by (locale + ":" + input.toLowerCase())
+        fakeOps.routedResponses.put("ru:руддщ", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("Пуджа", 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem("Нужды", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:hello", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem("hello's", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:ghbdtn", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("gbs", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:привет", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem("приветик", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:сфе", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("сфера", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:cat", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("cat", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:привкт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("Привет", 1, "main", null)),
+                        true, null, false)));
+        fakeOps.routedResponses.put("ru:руддш", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("пуджа", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:helli", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null)),
+                        true, null, false)));
+
+        // 1. "Руддщ" on RU -> promotes case-preserved "Hello" with willAutocorrect=true
+        YandexT9ProtoModels.SuggestionsResult ruToEn = engine.querySuggestions(
+                "ru", "Руддщ", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), true, "", "org.telegram.messenger", false);
+        assertTrue(ruToEn.willAutocorrect);
+        assertEquals("Hello", ruToEn.suggestions.get(0).text);
+        assertEquals(3, fakeOps.createdProximityHandles.size());
+        assertEquals(1, countSessionHandles(fakeOps.lastSuggestionsRequest));
+
+        // 2. "ghbdtn" on EN -> promotes "привет" with willAutocorrect=true
+        YandexT9ProtoModels.SuggestionsResult enToRu = engine.querySuggestions(
+                "en", "ghbdtn", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue(enToRu.willAutocorrect);
+        assertEquals("привет", enToRu.suggestions.get(0).text);
+        assertEquals(4, fakeOps.createdProximityHandles.size());
+
+        // 3. Prefix guard: "сфе" matches Russian prefix "сфера" -> NEVER jumps to English "cat"!
+        int callsBeforePrefix = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult prefixRes = engine.querySuggestions(
+                "ru", "сфе", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("сфера", prefixRes.suggestions.get(0).text);
+        assertEquals("Valid primary prefix must not query companion dict",
+                callsBeforePrefix + 1, fakeOps.suggestionsCalls);
+
+        // 4. Same-language typo "Привкт" stays Russian "Привет"
+        YandexT9ProtoModels.SuggestionsResult typoRes = engine.querySuggestions(
+                "ru", "Привкт", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), true, "", "org.telegram.messenger", false);
+        assertTrue(typoRes.willAutocorrect);
+        assertEquals("Привет", typoRes.suggestions.get(0).text);
+
+        // 5. Wrong-layout typo "Руддш" (remapped "Helli" -> EN autocorrect "Hello")
+        YandexT9ProtoModels.SuggestionsResult wrongLayoutTypo = engine.querySuggestions(
+                "ru", "Руддш", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), true, "", "org.telegram.messenger", false);
+        assertTrue(wrongLayoutTypo.willAutocorrect);
+        assertEquals("Hello", wrongLayoutTypo.suggestions.get(0).text);
+
+        // 6. Release frees ALL 4 proximity handles (2 primary + 2 companion) -> zero leaks!
+        engine.release();
+        assertEquals(4, fakeOps.releasedProximityHandles.size());
     }
 
     @Test
@@ -681,6 +802,19 @@ public class YandexT9EngineSessionTest {
         }
     }
 
+    private static int countSessionHandles(byte[] requestBytes) {
+        int count = 0;
+        YandexProtoWire.Reader r = new YandexProtoWire.Reader(requestBytes);
+        while (r.hasRemaining()) {
+            int tag = r.readTag();
+            if (YandexProtoWire.getFieldNumber(tag) == 1) {
+                count++;
+            }
+            r.skipField(tag);
+        }
+        return count;
+    }
+
     private static final class FakeNativeOps implements YandexT9Engine.NativeOps {
         int loadLibraryCalls;
         int multiAutoccInitCalls;
@@ -691,8 +825,10 @@ public class YandexT9EngineSessionTest {
         final List<Long> closedDictionaryHandles = new ArrayList<>();
         final List<Long> createdProximityHandles = new ArrayList<>();
         final List<Long> releasedProximityHandles = new ArrayList<>();
+        final Map<String, byte[]> routedResponses = new LinkedHashMap<>();
         int personalPatchCalls;
         int savePersonalCalls;
+        int suggestionsCalls;
         boolean savePersonalReturnsSuccess = true;
         byte[] lastSuggestionsRequest;
         byte[] nextSuggestionsResponse = new byte[0];
@@ -769,7 +905,30 @@ public class YandexT9EngineSessionTest {
             if (throwOnSuggestions) {
                 throw new UnsatisfiedLinkError("simulated native crash");
             }
+            suggestionsCalls++;
             lastSuggestionsRequest = request;
+            if (!routedResponses.isEmpty()) {
+                String reqLocale = "";
+                String reqInput = "";
+                YandexProtoWire.Reader r = new YandexProtoWire.Reader(request);
+                while (r.hasRemaining()) {
+                    int tag = r.readTag();
+                    int field = YandexProtoWire.getFieldNumber(tag);
+                    if (field == 2) {
+                        reqLocale = r.readString();
+                    } else if (field == 5) {
+                        reqInput = r.readString();
+                    } else {
+                        r.skipField(tag);
+                    }
+                }
+                String key = reqLocale + ":" + reqInput.toLowerCase(java.util.Locale.ROOT);
+                byte[] routed = routedResponses.get(key);
+                if (routed != null) {
+                    return routed;
+                }
+                return new byte[0];
+            }
             return nextSuggestionsResponse;
         }
     }

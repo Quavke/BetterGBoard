@@ -35,6 +35,8 @@ public final class YandexT9Engine {
     private static final int SELFTEST_WIDTH = 1080;
     private static final int SELFTEST_HEIGHT = 720;
     private static final int SELFTEST_KEY_HEIGHT = 140;
+    private static final String EN_BIJECTIVE_ALPHABET = "qwertyuiopasdfghjklzxcvbnm";
+    private static final String RU_BIJECTIVE_ALPHABET = "йцукенгшщзфывапролдячсмить";
 
     interface NativeOps {
         void loadLibrary(File nativeLibDir);
@@ -184,6 +186,34 @@ public final class YandexT9Engine {
         }
     }
 
+    private static final class CachedLayoutGeometry {
+        final String layoutId;
+        final int width;
+        final int height;
+        final int mostCommonKeyWidth;
+        final int mostCommonKeyHeight;
+        final int keysHash;
+        final List<YandexT9ProtoModels.KeyRect> keys;
+
+        CachedLayoutGeometry(
+                String layoutId,
+                int width,
+                int height,
+                int mostCommonKeyWidth,
+                int mostCommonKeyHeight,
+                int keysHash,
+                List<YandexT9ProtoModels.KeyRect> keys
+        ) {
+            this.layoutId = layoutId;
+            this.width = width;
+            this.height = height;
+            this.mostCommonKeyWidth = mostCommonKeyWidth;
+            this.mostCommonKeyHeight = mostCommonKeyHeight;
+            this.keysHash = keysHash;
+            this.keys = Collections.unmodifiableList(new ArrayList<>(keys));
+        }
+    }
+
     private static volatile YandexT9Engine instance;
 
     private final Context appContext;
@@ -197,6 +227,8 @@ public final class YandexT9Engine {
     private boolean multiAutoccInitialized;
     private final Map<String, OpenedDictionary> openedDictionaries = new LinkedHashMap<>();
     private final Map<String, CachedProximity> proximityCache = new LinkedHashMap<>();
+    private final Map<String, CachedLayoutGeometry> layoutGeometries = new LinkedHashMap<>();
+    private final Map<String, CachedProximity> companionProximityCache = new LinkedHashMap<>();
 
     private YandexT9Engine(
             Context appContext,
@@ -322,6 +354,15 @@ public final class YandexT9Engine {
                     keysHash
             );
             synchronized (lock) {
+                layoutGeometries.put(lang, new CachedLayoutGeometry(
+                        resolvedLayoutId,
+                        width,
+                        height,
+                        mostCommonKeyWidth,
+                        mostCommonKeyHeight,
+                        keysHash,
+                        keys
+                ));
                 CachedProximity existing = proximityCache.get(lang);
                 if (existing != null && existing.handle != 0L && newKey.equals(existing.key)) {
                     return;
@@ -329,6 +370,14 @@ public final class YandexT9Engine {
                 if (existing != null && existing.handle != 0L) {
                     releaseProximityHandleQuietly(existing.handle);
                     proximityCache.remove(lang);
+                }
+                String companion = companionBilingualLocale(lang);
+                if (companion != null) {
+                    String compCacheKey = companionProximityCacheKey(lang, companion);
+                    CachedProximity oldComp = companionProximityCache.remove(compCacheKey);
+                    if (oldComp != null && oldComp.handle != 0L) {
+                        releaseProximityHandleQuietly(oldComp.handle);
+                    }
                 }
                 byte[] descPayload = YandexT9ProtoModels.encodeKeyboardDescription(
                         lang,
@@ -401,6 +450,7 @@ public final class YandexT9Engine {
                 return querySuggestionsWithProximityLocked(
                         lang,
                         proximityHandle,
+                        0L,
                         typedInput,
                         points,
                         prevWords,
@@ -419,9 +469,49 @@ public final class YandexT9Engine {
         }
     }
 
+    /**
+     * Pure-Java bijective 26-letter ЙЦУКЕН ↔ QWERTY cross-layout remapper preserving per-character
+     * case. Returns {@code null} for unsupported locale pairs or if any character falls outside the
+     * 26-letter bijective map (so Russian letters like ж/х/ъ/э/б/ю/ё, digits, or punctuation are
+     * never garbled).
+     */
+    public static String remapCrossLayout(String input, String fromLocale, String toLocale) {
+        if (input == null || input.isEmpty()) {
+            return null;
+        }
+        String from = extractBaseLocale(fromLocale);
+        String to = extractBaseLocale(toLocale);
+        String sourceAlphabet;
+        String targetAlphabet;
+        if ("ru".equals(from) && "en".equals(to)) {
+            sourceAlphabet = RU_BIJECTIVE_ALPHABET;
+            targetAlphabet = EN_BIJECTIVE_ALPHABET;
+        } else if ("en".equals(from) && "ru".equals(to)) {
+            sourceAlphabet = EN_BIJECTIVE_ALPHABET;
+            targetAlphabet = RU_BIJECTIVE_ALPHABET;
+        } else {
+            return null;
+        }
+
+        StringBuilder out = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+            boolean upper = Character.isUpperCase(ch);
+            char lower = Character.toLowerCase(ch);
+            int idx = sourceAlphabet.indexOf(lower);
+            if (idx < 0) {
+                return null;
+            }
+            char mapped = targetAlphabet.charAt(idx);
+            out.append(upper ? Character.toUpperCase(mapped) : mapped);
+        }
+        return out.toString();
+    }
+
     private YandexT9ProtoModels.SuggestionsResult querySuggestionsWithProximityLocked(
             String lang,
             long proximityHandle,
+            long companionProximityOverride,
             String typedInput,
             List<YandexT9ProtoModels.TouchPoint> points,
             List<String> prevWords,
@@ -437,56 +527,388 @@ public final class YandexT9Engine {
             return YandexT9ProtoModels.SuggestionsResult.empty();
         }
 
-        List<YandexT9ProtoModels.DictionarySession> sessions = new ArrayList<>(2);
-        sessions.add(new YandexT9ProtoModels.DictionarySession(
-                primary.handle,
-                YandexT9ProtoModels.DT_MAIN
-        ));
-
-        String companion = companionBilingualLocale(lang);
-        if (companion != null
-                && multiAutoccInitialized
-                && isMultiAutoccEnabled()
-                && assetManager.isLanguageDownloaded(companion)) {
-            openDictionaryIfNeededLocked(companion);
-            OpenedDictionary secondary = openedDictionaries.get(companion);
-            if (secondary != null && secondary.handle != 0L) {
-                sessions.add(new YandexT9ProtoModels.DictionarySession(
-                        secondary.handle,
-                        YandexT9ProtoModels.DT_MAIN
-                ));
-            }
-        }
-
-        YandexT9ProtoModels.GetSuggestionsRequest request =
-                new YandexT9ProtoModels.GetSuggestionsRequest();
-        request.dictionarySessions = sessions;
-        request.locale = lang;
-        request.proximityInfoHandle = proximityHandle;
-        request.points = boundPoints(points);
-        request.input = isSwipe ? "" : (typedInput != null ? typedInput : "");
-        request.prevWordsInfo = buildPrevWordsInfo(prevWords, startOfSentence);
-        request.optionsArray = YandexT9ProtoModels.buildOptionsArray(
+        String safeInput = isSwipe ? "" : (typedInput != null ? typedInput : "");
+        List<YandexT9ProtoModels.TouchPoint> boundedPoints = boundPoints(points);
+        List<YandexT9ProtoModels.WordInfo> prevWordsInfo =
+                buildPrevWordsInfo(prevWords, startOfSentence);
+        List<Integer> optionsArray = YandexT9ProtoModels.buildOptionsArray(
                 isSwipe,
                 capitalizationMode,
                 autocorrectEnabled
         );
+
+        // Always isolate the primary query to the active dictionary session so next-word, swipe,
+        // and same-script tap predictions never leak words from an inactive companion language.
+        YandexT9ProtoModels.SuggestionsResult primaryResult = querySingleDictionaryLocked(
+                primary,
+                lang,
+                proximityHandle,
+                safeInput,
+                boundedPoints,
+                prevWordsInfo,
+                optionsArray,
+                packageName,
+                fullContext
+        );
+
+        YandexT9ProtoModels.SuggestionsResult finalResult = primaryResult;
+        if (!isSwipe && safeInput.length() >= 2 && isMultiAutoccEnabled()) {
+            YandexT9ProtoModels.SuggestionsResult crossLayoutResult = tryCrossLayoutFallbackLocked(
+                    lang,
+                    safeInput,
+                    primaryResult,
+                    companionProximityOverride,
+                    boundedPoints,
+                    prevWordsInfo,
+                    optionsArray,
+                    packageName,
+                    fullContext,
+                    capitalizationMode,
+                    autocorrectEnabled
+            );
+            if (crossLayoutResult != null) {
+                finalResult = crossLayoutResult;
+            }
+        }
+
+        YandexT9Diagnostics.recordSuggestions(
+                lang,
+                isSwipe ? "<swipe>" : safeInput,
+                finalResult.suggestions.size(),
+                finalResult.willAutocorrect,
+                isSwipe
+        );
+        return finalResult;
+    }
+
+    private YandexT9ProtoModels.SuggestionsResult querySingleDictionaryLocked(
+            OpenedDictionary dict,
+            String locale,
+            long proximityHandle,
+            String input,
+            List<YandexT9ProtoModels.TouchPoint> boundedPoints,
+            List<YandexT9ProtoModels.WordInfo> prevWordsInfo,
+            List<Integer> optionsArray,
+            String packageName,
+            String fullContext
+    ) {
+        YandexT9ProtoModels.GetSuggestionsRequest request =
+                new YandexT9ProtoModels.GetSuggestionsRequest();
+        request.dictionarySessions = Collections.singletonList(
+                new YandexT9ProtoModels.DictionarySession(
+                        dict.handle,
+                        YandexT9ProtoModels.DT_MAIN
+                )
+        );
+        request.locale = locale;
+        request.proximityInfoHandle = proximityHandle;
+        request.points = boundedPoints;
+        request.input = input != null ? input : "";
+        request.prevWordsInfo = prevWordsInfo;
+        request.optionsArray = optionsArray;
         request.packageName = packageName != null ? packageName : "";
         request.isUrgent = true;
         request.fullContext = fullContext != null ? fullContext : "";
 
         byte[] reqBytes = YandexT9ProtoModels.encodeGetSuggestionsRequest(request);
         byte[] respBytes = nativeOps.getSuggestions(reqBytes);
-        YandexT9ProtoModels.SuggestionsResult result =
-                YandexT9ProtoModels.decodeGetSuggestionsResult(respBytes);
-        YandexT9Diagnostics.recordSuggestions(
-                lang,
-                isSwipe ? "<swipe>" : request.input,
-                result.suggestions.size(),
-                result.willAutocorrect,
-                isSwipe
+        return YandexT9ProtoModels.decodeGetSuggestionsResult(respBytes);
+    }
+
+    private YandexT9ProtoModels.SuggestionsResult tryCrossLayoutFallbackLocked(
+            String activeLang,
+            String typedInput,
+            YandexT9ProtoModels.SuggestionsResult primaryResult,
+            long companionProximityOverride,
+            List<YandexT9ProtoModels.TouchPoint> boundedPoints,
+            List<YandexT9ProtoModels.WordInfo> prevWordsInfo,
+            List<Integer> optionsArray,
+            String packageName,
+            String fullContext,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
+        String companion = companionBilingualLocale(activeLang);
+        if (companion == null || !assetManager.isLanguageDownloaded(companion)) {
+            return null;
+        }
+        String typedLower = typedInput.toLowerCase(Locale.ROOT);
+        if (hasExactOrPrefixMatch(primaryResult.suggestions, typedLower)) {
+            return null;
+        }
+        String remapped = remapCrossLayout(typedInput, activeLang, companion);
+        if (remapped == null || remapped.isEmpty()) {
+            return null;
+        }
+        if (!openDictionaryIfNeededLocked(companion)) {
+            return null;
+        }
+        OpenedDictionary secondary = openedDictionaries.get(companion);
+        if (secondary == null || secondary.handle == 0L) {
+            return null;
+        }
+
+        long companionProx = companionProximityOverride != 0L
+                ? companionProximityOverride
+                : getOrCreateCompanionProximityLocked(activeLang, companion);
+
+        YandexT9ProtoModels.SuggestionsResult companionResult = querySingleDictionaryLocked(
+                secondary,
+                companion,
+                companionProx,
+                remapped,
+                boundedPoints,
+                prevWordsInfo,
+                optionsArray,
+                packageName,
+                fullContext
         );
-        return result;
+        if (companionResult.suggestions.isEmpty()) {
+            return null;
+        }
+
+        String remappedLower = remapped.toLowerCase(Locale.ROOT);
+        YandexT9ProtoModels.SuggestionItem exactMatch = null;
+        boolean companionHasPrefix = false;
+        for (int i = 0; i < companionResult.suggestions.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            String candLower = item.text.toLowerCase(Locale.ROOT);
+            if (exactMatch == null && candLower.equals(remappedLower)) {
+                exactMatch = item;
+            }
+            if (candLower.startsWith(remappedLower)) {
+                companionHasPrefix = true;
+            }
+        }
+
+        // (a) Exact companion match: promote case-preserved remapped word to suggestions[0]
+        // (wins even if primary produced a weak typo guess on gibberish like "Руддщ" -> "Пуджа").
+        if (exactMatch != null) {
+            List<YandexT9ProtoModels.SuggestionItem> promoted =
+                    new ArrayList<>(companionResult.suggestions.size());
+            promoted.add(new YandexT9ProtoModels.SuggestionItem(
+                    remapped,
+                    exactMatch.typeFlags,
+                    exactMatch.tag,
+                    exactMatch.additionalForms
+            ));
+            for (int i = 0; i < companionResult.suggestions.size(); i++) {
+                YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
+                if (item == null || item.text == null || item.text.isEmpty()) {
+                    continue;
+                }
+                if (item.text.toLowerCase(Locale.ROOT).equals(remappedLower)) {
+                    continue;
+                }
+                promoted.add(applyCrossLayoutCase(item, remapped, capitalizationMode));
+            }
+            boolean willAc = autocorrectEnabled && typedInput.length() >= 3;
+            return new YandexT9ProtoModels.SuggestionsResult(
+                    promoted,
+                    willAc,
+                    companionResult.emojis,
+                    companionResult.isBlocked
+            );
+        }
+
+        // (b) Wrong-layout typo/prefix when primary did not claim a strong autocorrect.
+        if (!primaryResult.willAutocorrect
+                && typedInput.length() >= 3
+                && (companionResult.willAutocorrect || companionHasPrefix)) {
+            List<YandexT9ProtoModels.SuggestionItem> cased =
+                    new ArrayList<>(companionResult.suggestions.size());
+            for (int i = 0; i < companionResult.suggestions.size(); i++) {
+                YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
+                if (item != null && item.text != null && !item.text.isEmpty()) {
+                    cased.add(applyCrossLayoutCase(item, remapped, capitalizationMode));
+                }
+            }
+            if (cased.isEmpty()) {
+                return null;
+            }
+            boolean willAc = autocorrectEnabled
+                    && companionResult.willAutocorrect
+                    && typedInput.length() >= 4;
+            return new YandexT9ProtoModels.SuggestionsResult(
+                    cased,
+                    willAc,
+                    companionResult.emojis,
+                    companionResult.isBlocked
+            );
+        }
+
+        return null;
+    }
+
+    private static boolean hasExactOrPrefixMatch(
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String lowerInput
+    ) {
+        if (suggestions == null || suggestions.isEmpty() || lowerInput.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < suggestions.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = suggestions.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            String candLower = item.text.toLowerCase(Locale.ROOT);
+            if (candLower.equals(lowerInput) || candLower.startsWith(lowerInput)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static YandexT9ProtoModels.SuggestionItem applyCrossLayoutCase(
+            YandexT9ProtoModels.SuggestionItem item,
+            String remappedInput,
+            int capitalizationMode
+    ) {
+        String text = item.text;
+        if (text == null || text.isEmpty()) {
+            return item;
+        }
+        boolean allUpper = capitalizationMode == YandexT9ProtoModels.CAP_MODE_ALL_CAPS
+                || isAllLettersUpper(remappedInput);
+        boolean firstUpper = capitalizationMode == YandexT9ProtoModels.CAP_MODE_FIRST_UPPER
+                || (!remappedInput.isEmpty() && Character.isUpperCase(remappedInput.charAt(0)));
+        String cased;
+        if (allUpper) {
+            cased = text.toUpperCase(Locale.ROOT);
+        } else if (firstUpper) {
+            int cp = text.codePointAt(0);
+            if (Character.isUpperCase(cp)) {
+                cased = text;
+            } else {
+                cased = new String(Character.toChars(Character.toTitleCase(cp)))
+                        + text.substring(Character.charCount(cp));
+            }
+        } else {
+            cased = text;
+        }
+        if (cased.equals(text)) {
+            return item;
+        }
+        return new YandexT9ProtoModels.SuggestionItem(
+                cased,
+                item.typeFlags,
+                item.tag,
+                item.additionalForms
+        );
+    }
+
+    private static boolean isAllLettersUpper(String text) {
+        if (text == null || text.length() < 2) {
+            return false;
+        }
+        int letters = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.isLetter(c)) {
+                if (!Character.isUpperCase(c)) {
+                    return false;
+                }
+                letters++;
+            }
+        }
+        return letters >= 2;
+    }
+
+    private long getOrCreateCompanionProximityLocked(String fromLang, String toLang) {
+        CachedLayoutGeometry geom = layoutGeometries.get(fromLang);
+        if (geom == null) {
+            CachedProximity fallback = proximityCache.get(toLang);
+            return fallback != null ? fallback.handle : 0L;
+        }
+        String cacheKey = companionProximityCacheKey(fromLang, toLang);
+        String compLayoutId = geom.layoutId + "_xlat_" + toLang;
+        ProximityKey compKey = new ProximityKey(
+                toLang,
+                compLayoutId,
+                geom.width,
+                geom.height,
+                geom.mostCommonKeyWidth,
+                geom.mostCommonKeyHeight,
+                geom.keysHash
+        );
+        CachedProximity existing = companionProximityCache.get(cacheKey);
+        if (existing != null && existing.handle != 0L && compKey.equals(existing.key)) {
+            return existing.handle;
+        }
+        if (existing != null && existing.handle != 0L) {
+            releaseProximityHandleQuietly(existing.handle);
+            companionProximityCache.remove(cacheKey);
+        }
+        List<YandexT9ProtoModels.KeyRect> remappedKeys = remapKeyRects(geom.keys, fromLang, toLang);
+        if (remappedKeys.isEmpty()) {
+            return 0L;
+        }
+        byte[] descPayload = YandexT9ProtoModels.encodeKeyboardDescription(
+                toLang,
+                geom.width,
+                geom.height,
+                geom.mostCommonKeyWidth,
+                geom.mostCommonKeyHeight,
+                remappedKeys,
+                compLayoutId
+        );
+        byte[] resp = nativeOps.createProximityInfo(descPayload);
+        long handle = YandexT9ProtoModels.decodeProximityInfo(resp);
+        if (handle != 0L) {
+            companionProximityCache.put(cacheKey, new CachedProximity(compKey, handle));
+        }
+        return handle;
+    }
+
+    private static List<YandexT9ProtoModels.KeyRect> remapKeyRects(
+            List<YandexT9ProtoModels.KeyRect> sourceKeys,
+            String fromLang,
+            String toLang
+    ) {
+        if (sourceKeys == null || sourceKeys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<YandexT9ProtoModels.KeyRect> remapped = new ArrayList<>(sourceKeys.size());
+        for (int i = 0; i < sourceKeys.size(); i++) {
+            YandexT9ProtoModels.KeyRect k = sourceKeys.get(i);
+            if (k == null || k.charCode <= 0) {
+                continue;
+            }
+            String mapped = remapCrossLayout(
+                    new String(Character.toChars(k.charCode)),
+                    fromLang,
+                    toLang
+            );
+            if (mapped != null && !mapped.isEmpty()) {
+                int mappedCode = Character.toLowerCase(mapped.codePointAt(0));
+                remapped.add(new YandexT9ProtoModels.KeyRect(
+                        k.x,
+                        k.y,
+                        k.width,
+                        k.height,
+                        mappedCode,
+                        null
+                ));
+            }
+        }
+        return remapped;
+    }
+
+    private static String companionProximityCacheKey(String fromLang, String toLang) {
+        return fromLang + "->" + toLang;
+    }
+
+    private static String extractBaseLocale(String locale) {
+        if (locale == null) {
+            return "";
+        }
+        String normalized = locale.trim().replace('_', '-').toLowerCase(Locale.ROOT);
+        int sep = normalized.indexOf('-');
+        return sep > 0 ? normalized.substring(0, sep) : normalized;
     }
 
     /**
@@ -541,6 +963,8 @@ public final class YandexT9Engine {
             List<YandexT9ProtoModels.KeyRect> enKeys = buildSyntheticEnglishKeys();
             long ruProx = 0L;
             long enProx = 0L;
+            long ruToEnProx = 0L;
+            long enToRuProx = 0L;
             try {
                 boolean ruReady = hasRu && ensureLoadedForLocale("ru");
                 boolean enReady = hasEn && ensureLoadedForLocale("en");
@@ -558,6 +982,14 @@ public final class YandexT9Engine {
                     report.append("Proximity(en): handle=").append(enProx)
                             .append(" keys=").append(enKeys.size()).append('\n');
                 }
+                if (ruReady && enReady) {
+                    ruToEnProx = createTemporaryProximity(
+                            "en", "selftest_ru_to_en_1080x720", 90,
+                            remapKeyRects(ruKeys, "ru", "en"));
+                    enToRuProx = createTemporaryProximity(
+                            "ru", "selftest_en_to_ru_1080x720", 108,
+                            remapKeyRects(enKeys, "en", "ru"));
+                }
 
                 runSelfTestCase(
                         report,
@@ -566,6 +998,7 @@ public final class YandexT9Engine {
                         hasRu ? "ru dict open failed" : "ru not downloaded",
                         "ru",
                         ruProx,
+                        ruToEnProx,
                         "привкт",
                         buildTapPoints(ruKeys, "привкт"),
                         false
@@ -577,6 +1010,7 @@ public final class YandexT9Engine {
                         (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
                         "ru",
                         ruProx,
+                        ruToEnProx,
                         "руддщ",
                         buildTapPoints(ruKeys, "руддщ"),
                         false
@@ -588,6 +1022,7 @@ public final class YandexT9Engine {
                         hasEn ? "en dict open failed" : "en not downloaded",
                         "en",
                         enProx,
+                        enToRuProx,
                         "helo",
                         buildTapPoints(enKeys, "helo"),
                         false
@@ -599,6 +1034,7 @@ public final class YandexT9Engine {
                         (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
                         "en",
                         enProx,
+                        enToRuProx,
                         "ghbdtn",
                         buildTapPoints(enKeys, "ghbdtn"),
                         false
@@ -610,18 +1046,25 @@ public final class YandexT9Engine {
                         hasRu ? "ru dict open failed" : "ru not downloaded",
                         "ru",
                         ruProx,
+                        0L,
                         "",
                         buildSwipePoints(ruKeys, "привет"),
                         true
                 );
             } finally {
-                if (ruProx != 0L || enProx != 0L) {
+                if (ruProx != 0L || enProx != 0L || ruToEnProx != 0L || enToRuProx != 0L) {
                     synchronized (lock) {
                         if (ruProx != 0L) {
                             releaseProximityHandleQuietly(ruProx);
                         }
                         if (enProx != 0L) {
                             releaseProximityHandleQuietly(enProx);
+                        }
+                        if (ruToEnProx != 0L) {
+                            releaseProximityHandleQuietly(ruToEnProx);
+                        }
+                        if (enToRuProx != 0L) {
+                            releaseProximityHandleQuietly(enToRuProx);
                         }
                     }
                 }
@@ -713,6 +1156,13 @@ public final class YandexT9Engine {
                     }
                 }
                 proximityCache.clear();
+                for (CachedProximity cached : companionProximityCache.values()) {
+                    if (cached != null && cached.handle != 0L) {
+                        releaseProximityHandleQuietly(cached.handle);
+                    }
+                }
+                companionProximityCache.clear();
+                layoutGeometries.clear();
 
                 for (OpenedDictionary dict : openedDictionaries.values()) {
                     if (dict != null && dict.handle != 0L) {
@@ -1044,6 +1494,7 @@ public final class YandexT9Engine {
             String skipReason,
             String locale,
             long proximityHandle,
+            long companionProximityHandle,
             String typedInput,
             List<YandexT9ProtoModels.TouchPoint> points,
             boolean isSwipe
@@ -1064,6 +1515,7 @@ public final class YandexT9Engine {
                 res = querySuggestionsWithProximityLocked(
                         locale,
                         proximityHandle,
+                        companionProximityHandle,
                         typedInput,
                         points,
                         Collections.<String>emptyList(),

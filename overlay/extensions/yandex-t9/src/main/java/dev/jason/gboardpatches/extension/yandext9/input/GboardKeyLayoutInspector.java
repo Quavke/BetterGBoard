@@ -317,12 +317,14 @@ public final class GboardKeyLayoutInspector {
 
         int[] rootLocation = new int[2];
         root.getLocationInWindow(rootLocation);
+        float rootScaleX = computeEffectiveScale(root, true);
+        float rootScaleY = computeEffectiveScale(root, false);
 
         List<KeyInfo> keys = new ArrayList<>(48);
         List<Integer> letterCodePoints = new ArrayList<>(40);
         InspectStats stats = new InspectStats();
-        collectSoftKeyViews(root, rootLocation[0], rootLocation[1], rootWidth, rootHeight,
-                0, keys, letterCodePoints, stats);
+        collectSoftKeyViews(root, rootLocation[0], rootLocation[1], rootScaleX, rootScaleY,
+                rootWidth, rootHeight, 0, keys, letterCodePoints, stats);
 
         String subtypeLocale = readCurrentSubtypeLocale(context);
         String spacebarLabel = findSpacebarLabel(keys);
@@ -607,7 +609,7 @@ public final class GboardKeyLayoutInspector {
     }
 
     private static void collectSoftKeyViews(View current, int rootX, int rootY,
-            int rootWidth, int rootHeight, int depth,
+            float rootScaleX, float rootScaleY, int rootWidth, int rootHeight, int depth,
             List<KeyInfo> outKeys, List<Integer> outLetterCodePoints, InspectStats stats) {
         if (current == null || depth > MAX_VIEW_TREE_DEPTH
                 || current.getVisibility() != View.VISIBLE
@@ -617,7 +619,8 @@ public final class GboardKeyLayoutInspector {
 
         if (isSoftKeyView(current)) {
             stats.softKeyCount++;
-            KeyInfo info = inspectSoftKeyView(current, rootX, rootY, rootWidth, rootHeight, stats);
+            KeyInfo info = inspectSoftKeyView(
+                    current, rootX, rootY, rootScaleX, rootScaleY, rootWidth, rootHeight, stats);
             if (info != null) {
                 outKeys.add(info);
                 if (info.kind == KeyKind.LETTER && info.charCode > 0) {
@@ -631,10 +634,31 @@ public final class GboardKeyLayoutInspector {
             ViewGroup group = (ViewGroup) current;
             int childCount = group.getChildCount();
             for (int i = 0; i < childCount; i++) {
-                collectSoftKeyViews(group.getChildAt(i), rootX, rootY, rootWidth, rootHeight,
-                        depth + 1, outKeys, outLetterCodePoints, stats);
+                collectSoftKeyViews(group.getChildAt(i), rootX, rootY, rootScaleX, rootScaleY,
+                        rootWidth, rootHeight, depth + 1, outKeys, outLetterCodePoints, stats);
             }
         }
+    }
+
+    private static float computeEffectiveScale(View root, boolean horizontal) {
+        float scale = 1f;
+        View current = root;
+        int hops = 0;
+        while (current != null && hops < 16) {
+            float s = Math.abs(horizontal ? current.getScaleX() : current.getScaleY());
+            if (s > 0.01f) {
+                scale *= s;
+            }
+            Object parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+            hops++;
+        }
+        return scale > 0.01f ? scale : 1f;
+    }
+
+    static int normalizeWindowDelta(int deltaPx, float scale) {
+        float safeScale = scale > 0.01f ? scale : 1f;
+        return Math.round(deltaPx / safeScale);
     }
 
     private static boolean isSoftKeyView(View view) {
@@ -643,11 +667,11 @@ public final class GboardKeyLayoutInspector {
     }
 
     private static KeyInfo inspectSoftKeyView(View keyView, int rootX, int rootY,
-            int rootWidth, int rootHeight, InspectStats stats) {
+            float rootScaleX, float rootScaleY, int rootWidth, int rootHeight, InspectStats stats) {
         int[] loc = new int[2];
         keyView.getLocationInWindow(loc);
-        int x = loc[0] - rootX;
-        int y = loc[1] - rootY;
+        int x = normalizeWindowDelta(loc[0] - rootX, rootScaleX);
+        int y = normalizeWindowDelta(loc[1] - rootY, rootScaleY);
         int w = keyView.getWidth();
         int h = keyView.getHeight();
         if (w <= 0 || h <= 0) {
@@ -712,7 +736,7 @@ public final class GboardKeyLayoutInspector {
         return new KeyInfo(x, y, w, h, kind, primaryText, 0, null, false);
     }
 
-    private static KeyKind classifyControlKey(String primaryText, String pressPayload,
+    static KeyKind classifyControlKey(String primaryText, String pressPayload,
             String contentDesc, String idName, int y, int width, int rootWidth, int rootHeight) {
         if (containsAnyToken(contentDesc, BACKSPACE_TOKENS)
                 || matchesAny(idName, "del", "backspace")
@@ -721,8 +745,7 @@ public final class GboardKeyLayoutInspector {
         }
         if (containsAnyToken(contentDesc, SPACE_TOKENS)
                 || matchesAny(idName, "space")
-                || " ".equals(pressPayload)
-                || (width >= Math.round(rootWidth * 0.25f) && y >= Math.round(rootHeight * 0.65f))) {
+                || " ".equals(pressPayload)) {
             return KeyKind.SPACE;
         }
         if (containsAnyToken(contentDesc, SHIFT_TOKENS)
@@ -735,6 +758,11 @@ public final class GboardKeyLayoutInspector {
                 || "\n".equals(pressPayload)
                 || "↵".equals(primaryText) || "⏎".equals(primaryText)) {
             return KeyKind.ENTER;
+        }
+        if (rootWidth > 0 && rootHeight > 0
+                && width >= Math.round(rootWidth * 0.25f)
+                && y >= Math.round(rootHeight * 0.65f)) {
+            return KeyKind.SPACE;
         }
         return KeyKind.OTHER;
     }

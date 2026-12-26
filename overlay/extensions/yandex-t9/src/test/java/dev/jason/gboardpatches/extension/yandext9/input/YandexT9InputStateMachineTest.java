@@ -18,6 +18,7 @@ import java.util.Set;
 
 import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
+import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 
 /**
@@ -972,6 +973,751 @@ public final class YandexT9InputStateMachineTest {
         assertEquals("пр", editor.getFullText());
     }
 
+    @Test
+    public void testHostStripsComposingTapCandidateSpaceBackspaceSwipeZeroDuplication() {
+        FakeEngine engine = new FakeEngine("ru", "en");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. Tap typing "Привкт" when host strips composing spans after EVERY edit -> ZERO duplication!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("Привет", 0, "", null),
+                        new YandexT9ProtoModels.SuggestionItem("Приветик", 0, "", null)),
+                true,
+                Collections.<String>emptyList(),
+                false);
+        long t = 1000L;
+        for (String ch : new String[] {"П", "Р", "И", "В", "К", "Т"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привкт", editor.getFullText());
+        assertEquals("Привкт", controller.getComposingWord());
+        assertEquals("Привкт", ui.lastVerbatimTyped);
+        assertEquals("Controller must never rely on setComposingText", 0, editor.setComposingCount);
+
+        // 2. Candidate tap replaces "Привкт" -> "Привет " (never appends "ПривктПривет ").
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("как", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onCandidateClicked(0, "Привет", editor);
+        assertEquals("Привет ", editor.getFullText());
+        assertEquals("", ui.lastVerbatimTyped);
+
+        // 3. Verbatim left-slot tap appends only space with zero delete/re-insert flash.
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("другой", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"р", "у", "д"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привет руд", editor.getFullText());
+        int deletesBeforeVerbatim = editor.deleteCount;
+        controller.onCandidateClicked(0, "руд", editor);
+        assertEquals("Привет руд ", editor.getFullText());
+        assertEquals("Verbatim tap must not delete/re-insert existing text",
+                deletesBeforeVerbatim, editor.deleteCount);
+
+        // 4. Space autocorrect -> Backspace undo -> Space non-autocorrect (all zero duplication!).
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("мир", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"м", "и", "т"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Привет руд мит", editor.getFullText());
+
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(spaceKey);
+        assertNotNull(bsKey);
+
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("Привет руд мир ", editor.getFullText());
+
+        // Undo autocorrect via Backspace
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("Привет руд мит", editor.getFullText());
+        assertEquals("мит", controller.getComposingWord());
+        assertEquals("мит", ui.lastVerbatimTyped);
+
+        // Normal composing backspace deletes 1 char cleanly
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("Привет руд ми", editor.getFullText());
+        assertEquals("ми", controller.getComposingWord());
+
+        // Non-autocorrect Space appends ONLY space (never duplicates "ми")
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("Привет руд ми ", editor.getFullText());
+
+        // 5. Consecutive swipes + swipe-then-tap + swipe Backspace delete
+        HostStripsComposingEditor swipeEditor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo kT = findKeyByText(ruLayout, "т");
+        GboardKeyLayoutInspector.KeyInfo kK = findKeyByText(ruLayout, "к");
+        assertNotNull(kP);
+        assertNotNull(kT);
+        assertNotNull(kK);
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), t);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), t + 40L);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), t + 80L);
+        t += 120L;
+        assertEquals("привет", swipeEditor.getFullText());
+
+        // Consecutive swipe "мир" inserts clean single space, ZERO duplication of "привет"
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("мир", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), t);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), t + 40L);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), t + 80L);
+        t += 120L;
+        assertEquals("привет мир", swipeEditor.getFullText());
+
+        // 1-tap Backspace deletes entire swiped word "мир" leaving "привет "
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        t += 100L;
+        assertEquals("привет ", swipeEditor.getFullText());
+
+        // Swipe "дела" then immediately tap letter 'к' -> "привет дела к" (zero duplication)
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("дела", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), t);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), t + 40L);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), t + 80L);
+        t += 120L;
+        assertEquals("привет дела", swipeEditor.getFullText());
+
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
+                0, kK.centerX(), kK.centerY(), t);
+        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
+                0, kK.centerX(), kK.centerY(), t + 30L);
+        assertEquals("привет дела к", swipeEditor.getFullText());
+    }
+
+    @Test
+    public void testStaleCandidateBarHiddenOnEmptySwitchSymbolsHoldHeaderAndNeuroDismiss() {
+        FakeEngine engine = new FakeEngine("ru", "en");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        neuro.available = true;
+        FakeSettings settings = new FakeSettings();
+        settings.neurocorrectEnabled = true;
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        FakeClock clock = new FakeClock(10_000L);
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot symbolsLayout = buildSymbolsLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.setMonotonicClockForTest(clock);
+        YandexT9InputController.EditorFieldInfo field =
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger");
+        controller.onInputViewStarted(field, false);
+
+        // Enter next-word mode via Spacebar autocorrect
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(kP);
+        assertNotNull(spaceKey);
+        assertNotNull(bsKey);
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 1000L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 1030L);
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("как", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), 1100L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), 1130L);
+        assertFalse("Next-word bar should be visible", ui.barHidden);
+        assertEquals("привет ", editor.getFullText());
+
+        // P1 #5: Stale onSelectionUpdated within 250ms grace must NOT clear lastAutocorrection!
+        clock.advance(50L);
+        HostStripsComposingEditor laggingEditor = new HostStripsComposingEditor();
+        laggingEditor.commitText("п", 1);
+        controller.onSelectionUpdated(1, 1, laggingEditor);
+        assertFalse("Next-word bar must stay visible during grace for non-empty lag", ui.barHidden);
+
+        // Undo must still work right after the stale selection event!
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), 1200L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), 1230L);
+        assertEquals("п", editor.getFullText());
+
+        // Re-commit via candidate click to re-enter next-word mode
+        controller.onCandidateClicked(0, "привет", editor);
+        assertFalse(ui.barHidden);
+
+        // 1. Delete-to-empty hides next-word bar IMMEDIATELY with zero grace delay!
+        HostStripsComposingEditor emptyEditor = new HostStripsComposingEditor();
+        controller.onSelectionUpdated(0, 0, emptyEditor);
+        assertTrue("Empty input must hide next-word bar immediately", ui.barHidden);
+
+        // 2. Language switch while empty composing hides stale next-word bar
+        controller.onCandidateClicked(0, "привет", editor);
+        assertFalse(ui.barHidden);
+        GboardKeyLayoutInspector.KeyInfo enShift = findKeyByKind(
+                enLayout, GboardKeyLayoutInspector.KeyKind.SHIFT);
+        assertNotNull(enShift);
+        controller.onTouchEvent(enLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, enShift.centerX(), enShift.centerY(), 2000L);
+        assertTrue("Locale switch must hide stale next-word bar", ui.barHidden);
+
+        // 3. Switching to ?123 symbols layout hides bar
+        controller.onCandidateClicked(0, "привет", editor);
+        assertFalse(ui.barHidden);
+        controller.onTouchEvent(symbolsLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, 50f, 50f, 2100L);
+        assertTrue("Non-alphabetic ?123 layout must hide bar", ui.barHidden);
+
+        // 4. Backspace hold delegation while composing hides bar
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 2200L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 2230L);
+        assertFalse(ui.barHidden);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), 2300L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, bsKey.centerX(), bsKey.centerY(), 2750L);
+        assertTrue("Backspace hold delegation must hide bar", ui.barHidden);
+        assertEquals("", controller.getComposingWord());
+
+        // 5. onInputViewStarted(..., restarting=true) also hides bar
+        controller.onCandidateClicked(0, "привет", editor);
+        assertFalse(ui.barHidden);
+        controller.onInputViewStarted(field, true);
+        assertTrue("restarting=true must still hide stale bar", ui.barHidden);
+
+        // 6. onHeaderToolButtonTapped hides bar & clears composing without altering editor text
+        HostStripsComposingEditor hdrEditor = new HostStripsComposingEditor();
+        controller.onTouchEvent(ruLayout, hdrEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 3000L);
+        controller.onTouchEvent(ruLayout, hdrEditor, YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 3030L);
+        assertEquals("п", hdrEditor.getFullText());
+        assertFalse(ui.barHidden);
+        controller.onHeaderToolButtonTapped();
+        assertTrue(ui.barHidden);
+        assertEquals("", controller.getComposingWord());
+        assertEquals("Header tool tap must not mutate editor text", "п", hdrEditor.getFullText());
+
+        // 7. onNeurocorrectDismissed clears neuro banner and restores next-word candidates
+        HostStripsComposingEditor neuroEditor = new HostStripsComposingEditor();
+        neuroEditor.commitText("привет как ", 1);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("сегодня", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onCandidateClicked(0, "дела", neuroEditor);
+        assertNotNull(neuro.lastCallback);
+        neuro.lastCallback.onResult("привет как дела", "Привет, как дела?", 0.92f);
+        assertEquals("Привет, как дела?", ui.lastNeuroCorrected);
+
+        controller.onNeurocorrectDismissed();
+        assertNull(ui.lastNeuroOriginal);
+        assertNull(ui.lastNeuroCorrected);
+        assertFalse("Existing next-word candidates should re-render after dismissing neuro", ui.barHidden);
+        assertEquals(1, ui.lastSuggestions.size());
+        assertEquals("сегодня", ui.lastSuggestions.get(0).text);
+    }
+
+    @Test
+    public void testClausePunctuationAutocorrectAndEllipsisGuard() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo kDot = findKeyByText(ruLayout, ".");
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(kDot);
+        assertNotNull(bsKey);
+
+        // 1. Typing "привт" with willAutocorrect=true then tapping '.' -> autocorrects to "привет."
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        long t = 1000L;
+        for (String ch : new String[] {"п", "р", "и", "в", "т"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 60L;
+        }
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kDot.centerX(), kDot.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kDot.centerX(), kDot.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привет.", editor.getFullText());
+
+        // Backspace immediately undoes punctuation autocorrect back to "привт"
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        t += 100L;
+        assertEquals("привт", editor.getFullText());
+        assertEquals("привт", controller.getComposingWord());
+
+        // 2. Candidate click auto-space -> '.' strips auto-space cleanly -> "..." works without spaces!
+        HostStripsComposingEditor ellipsisEditor = new HostStripsComposingEditor();
+        controller.onCandidateClicked(0, "Привет", ellipsisEditor);
+        assertEquals("Привет ", ellipsisEditor.getFullText());
+
+        // Dot #1 strips auto-space (intercepted, NO trailing space appended)
+        assertFalse(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_DOWN,
+                0, kDot.centerX(), kDot.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_UP,
+                0, kDot.centerX(), kDot.centerY(), t + 30L));
+        t += 80L;
+        assertEquals("Привет.", ellipsisEditor.getFullText());
+
+        // Dot #2 & #3 pass through to stock Gboard cleanly (simulating stock Gboard inserting '.')
+        assertFalse(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_DOWN,
+                0, kDot.centerX(), kDot.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_UP,
+                0, kDot.centerX(), kDot.centerY(), t + 30L));
+        ellipsisEditor.commitText(".", 1);
+        t += 80L;
+        assertFalse(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_DOWN,
+                0, kDot.centerX(), kDot.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, ellipsisEditor, YandexT9InputController.ACTION_UP,
+                0, kDot.centerX(), kDot.centerY(), t + 30L));
+        ellipsisEditor.commitText(".", 1);
+        assertEquals("Привет...", ellipsisEditor.getFullText());
+    }
+
+    @Test
+    public void testShiftFastDoubleTapAtSentenceStartAndTwoThumbNonPrintableRollover() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot lowerRuLayout = buildRussianLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo shiftKey = findKeyByKind(
+                shiftedRuLayout, GboardKeyLayoutInspector.KeyKind.SHIFT);
+        assertNotNull(shiftKey);
+
+        // 1. At sentence start (Auto-Shift ON): fast double-tap Shift -> tap 1 turns Auto-Shift OFF,
+        //    tap 2 turns single-shot Shift ON (must NOT enter CapsLock!).
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, shiftKey.centerX(), shiftKey.centerY(), 1000L);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, shiftKey.centerX(), shiftKey.centerY(), 1030L);
+        controller.onTouchEvent(lowerRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, shiftKey.centerX(), shiftKey.centerY(), 1120L);
+        controller.onTouchEvent(lowerRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, shiftKey.centerX(), shiftKey.centerY(), 1150L);
+
+        long t = 1220L;
+        for (String ch : new String[] {"П", "Р", "И"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 70L;
+        }
+        assertEquals("Fast double-tap from Auto-Shift must stay single-shot, not CapsLock",
+                "При", editor.getFullText());
+        assertEquals(YandexT9InputController.CAP_MODE_FIRST_UPPER, engine.lastCapMode);
+
+        // 2. Two-thumb rollover from letter onto non-printable "?123" must NOT swallow "?123"!
+        List<GboardKeyLayoutInspector.KeyInfo> keysWithMode = new ArrayList<>(lowerRuLayout.keys);
+        GboardKeyLayoutInspector.KeyInfo modeKey = new GboardKeyLayoutInspector.KeyInfo(
+                145, 330, 50, 110, GboardKeyLayoutInspector.KeyKind.OTHER,
+                "?123", 0, null, false);
+        keysWithMode.add(modeKey);
+        GboardKeyLayoutInspector.LayoutSnapshot modeLayout =
+                new GboardKeyLayoutInspector.LayoutSnapshot(1020, 460, "ru", keysWithMode);
+
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(modeLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo kShift = findKeyByKind(
+                modeLayout, GboardKeyLayoutInspector.KeyKind.SHIFT);
+        assertNotNull(kP);
+        assertNotNull(kShift);
+
+        HostStripsComposingEditor rollEditor = new HostStripsComposingEditor();
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 2000L));
+        assertFalse("Rollover onto ?123 must return false (pass through to Gboard)",
+                controller.onTouchEvent(modeLayout, rollEditor,
+                        YandexT9InputController.ACTION_POINTER_DOWN,
+                        1, modeKey.centerX(), modeKey.centerY(), 2030L));
+        assertEquals("п", rollEditor.getFullText());
+        assertEquals("", controller.getComposingWord());
+        assertTrue(ui.barHidden);
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor,
+                YandexT9InputController.ACTION_POINTER_UP,
+                1, modeKey.centerX(), modeKey.centerY(), 2060L));
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor,
+                YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 2090L));
+
+        // 3. Two-thumb rollover from letter onto SHIFT must also return false (not swallow SHIFT)
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 3000L));
+        assertFalse("Rollover onto SHIFT must return false (pass through to Gboard)",
+                controller.onTouchEvent(modeLayout, rollEditor,
+                        YandexT9InputController.ACTION_POINTER_DOWN,
+                        1, kShift.centerX(), kShift.centerY(), 3030L));
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor,
+                YandexT9InputController.ACTION_POINTER_UP,
+                1, kShift.centerX(), kShift.centerY(), 3060L));
+        assertFalse(controller.onTouchEvent(modeLayout, rollEditor,
+                YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 3090L));
+    }
+
+    @Test
+    public void testSwipePolishesPersonalDictRoutingAndStaleNeuroDiscard() {
+        FakeEngine engine = new FakeEngine("ru", "en");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        neuro.available = true;
+        FakeSettings settings = new FakeSettings();
+        settings.neurocorrectEnabled = true;
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. Short adjacent 2-letter swipe (~0.65 * keyWidth) activates swipe & capitalizes ALL displayed candidates
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null),
+                        new YandexT9ProtoModels.SuggestionItem("приветик", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        GboardKeyLayoutInspector.KeyInfo kY = findKeyByText(shiftedRuLayout, "Й");
+        GboardKeyLayoutInspector.KeyInfo kTs = findKeyByText(shiftedRuLayout, "Ц");
+        assertNotNull(kY);
+        assertNotNull(kTs);
+        // Move ~55px (0.64 * 86px: below old 0.85 threshold, above new 0.55 threshold!)
+        float startX = kY.x + kY.width - 10f;
+        float endX = startX + 55f;
+        assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, startX, kY.centerY(), 1000L));
+        assertTrue(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, endX, kTs.centerY(), 1040L));
+        assertTrue(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, endX, kTs.centerY(), 1080L));
+
+        assertEquals("Привет", editor.getFullText());
+        assertEquals("Привет", ui.lastVerbatimTyped);
+        assertEquals(2, ui.lastSuggestions.size());
+        assertEquals("Привет", ui.lastSuggestions.get(0).text);
+        assertEquals("ALL swipe candidates must inherit swipeCapMode",
+                "Приветик", ui.lastSuggestions.get(1).text);
+
+        // 2. Vertical slide on Spacebar must NOT trigger horizontal cursor trackpad delegation
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                shiftedRuLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+        assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), 1200L));
+        assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, spaceKey.centerX() + 18f, spaceKey.centerY() + 45f, 1240L));
+        assertTrue("Vertical Spacebar slip must still complete Space commit, not trackpad",
+                controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, spaceKey.centerX() + 18f, spaceKey.centerY() + 45f, 1280L));
+        assertEquals("Привет ", editor.getFullText());
+
+        // 3. Personal dict script routing: Latin word accepted on RU layout goes to "en", not "ru"
+        controller.onCandidateClicked(0, "Hello", editor);
+        assertEquals("en", engine.lastAcceptedLocale);
+        assertEquals("ru", YandexT9InputController.resolvePersonalDictLocale("en", "привет"));
+        assertEquals("en", YandexT9InputController.resolvePersonalDictLocale("ru", "Hello"));
+        assertEquals("uk", YandexT9InputController.resolvePersonalDictLocale("uk", "привіт"));
+
+        // 4. Stale async neurocorrect callback discarded if user resumed typing
+        HostStripsComposingEditor neuroEditor = new HostStripsComposingEditor();
+        neuroEditor.commitText("привет как ", 1);
+        controller.onCandidateClicked(0, "дела", neuroEditor);
+        assertNotNull(neuro.lastCallback);
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(shiftedRuLayout, "П");
+        assertNotNull(kP);
+        controller.onTouchEvent(shiftedRuLayout, neuroEditor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 2000L);
+        controller.onTouchEvent(shiftedRuLayout, neuroEditor, YandexT9InputController.ACTION_UP,
+                0, kP.centerX(), kP.centerY(), 2030L);
+        ui.lastNeuroCorrected = null;
+        neuro.lastCallback.onResult("привет как дела", "Привет, как дела?", 0.93f);
+        assertNull("Stale neuro callback must be discarded while composing a new word",
+                ui.lastNeuroCorrected);
+    }
+
+    @Test
+    public void testCrossLayoutRemapperAndInspectorControlClassification() {
+        // Bijective 26-letter RU <-> EN remapping with exact case preservation
+        assertEquals("Hello", YandexT9Engine.remapCrossLayout("Руддщ", "ru", "en"));
+        assertEquals("HELLO", YandexT9Engine.remapCrossLayout("РУДДЩ", "ru", "en"));
+        assertEquals("hello", YandexT9Engine.remapCrossLayout("руддщ", "ru", "en"));
+        assertEquals("привет", YandexT9Engine.remapCrossLayout("ghbdtn", "en", "ru"));
+        assertEquals("Привет", YandexT9Engine.remapCrossLayout("Ghbdtn", "en", "ru"));
+        assertEquals("ПРИВЕТ", YandexT9Engine.remapCrossLayout("GHBDTN", "en", "ru"));
+        assertEquals("как", YandexT9Engine.remapCrossLayout("rfr", "en", "ru"));
+        assertEquals("дела", YandexT9Engine.remapCrossLayout("ltkf", "en", "ru"));
+
+        // Non-bijective guard: ж/х/ъ/э/б/ю/ё, digits, punctuation, wrong script, unsupported locales -> null
+        assertNull(YandexT9Engine.remapCrossLayout("жизнь", "ru", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("ёлка", "ru", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("привет!", "ru", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("hello1", "en", "ru"));
+        assertNull(YandexT9Engine.remapCrossLayout("hello", "ru", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("привет", "en", "ru"));
+        assertNull(YandexT9Engine.remapCrossLayout("hallo", "de", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("", "ru", "en"));
+
+        // P2 #12: Wide bottom-row Enter and Shift must NOT be misclassified as Spacebar
+        assertEquals(GboardKeyLayoutInspector.KeyKind.ENTER,
+                GboardKeyLayoutInspector.classifyControlKey(
+                        "↵", "\n", "send", "key_pos_ime_action", 360, 320, 1080, 480));
+        assertEquals(GboardKeyLayoutInspector.KeyKind.SHIFT,
+                GboardKeyLayoutInspector.classifyControlKey(
+                        "⇧", null, "shift", "key_pos_shift", 360, 300, 1080, 480));
+        assertEquals(GboardKeyLayoutInspector.KeyKind.SPACE,
+                GboardKeyLayoutInspector.classifyControlKey(
+                        "", null, "", "key_pos_bottom_center", 360, 450, 1080, 480));
+
+        // P2 #12: Floating/one-handed scale normalization
+        assertEquals(200, GboardKeyLayoutInspector.normalizeWindowDelta(160, 0.8f));
+        assertEquals(160, GboardKeyLayoutInspector.normalizeWindowDelta(160, 1.0f));
+        assertEquals(160, GboardKeyLayoutInspector.normalizeWindowDelta(160, 0.0f));
+    }
+
+    @Test
+    public void testEmptySwipeSuggestionGuardAndExactVsCaseOnlyAutocorrect() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        HostStripsComposingEditor editor = new HostStripsComposingEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. Finding #2: empty swipe suggestion under CAP_MODE_FIRST_UPPER and CAP_MODE_LOWER
+        //    must hide bar cleanly without IndexOutOfBoundsException / NullPointerException.
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(new YandexT9ProtoModels.SuggestionItem("", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        GboardKeyLayoutInspector.KeyInfo kY = findKeyByText(shiftedRuLayout, "Й");
+        GboardKeyLayoutInspector.KeyInfo kTs = findKeyByText(shiftedRuLayout, "Ц");
+        assertNotNull(kY);
+        assertNotNull(kTs);
+        ui.barHidden = false;
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kY.centerX(), kY.centerY(), 1000L);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kTs.centerX(), kTs.centerY(), 1040L);
+        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kTs.centerX(), kTs.centerY(), 1080L);
+        assertTrue("Empty swipe suggestion under CAP_MODE_FIRST_UPPER must hide bar", ui.barHidden);
+        assertEquals("", editor.getFullText());
+
+        GboardKeyLayoutInspector.KeyInfo kLowerY = findKeyByText(ruLayout, "й");
+        GboardKeyLayoutInspector.KeyInfo kLowerTs = findKeyByText(ruLayout, "ц");
+        assertNotNull(kLowerY);
+        assertNotNull(kLowerTs);
+        ui.barHidden = false;
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kLowerY.centerX(), kLowerY.centerY(), 1200L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kLowerTs.centerX(), kLowerTs.centerY(), 1240L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kLowerTs.centerX(), kLowerTs.centerY(), 1280L);
+        assertTrue("Empty swipe suggestion under CAP_MODE_LOWER must hide bar", ui.barHidden);
+        assertEquals("", editor.getFullText());
+
+        // 2. Finding #4a: exact match with engine willAutocorrect=true must report willAutocorrect=false!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(new YandexT9ProtoModels.SuggestionItem("дом", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        long t = 1500L;
+        for (String ch : new String[] {"д", "о", "м"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 60L;
+        }
+        assertFalse("Exact match must not display a false autocorrect pill", ui.lastWillAutocorrect);
+        assertEquals("дом", ui.lastVerbatimTyped);
+
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("дом ", editor.getFullText());
+
+        // 3. Finding #4b: case-only autocorrect ("москва" -> "Москва") MUST keep willAutocorrect=true
+        //    and replace on Spacebar!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(new YandexT9ProtoModels.SuggestionItem("Москва", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"м", "о", "с", "к", "в", "а"}) {
+            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
+            assertNotNull(key);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, key.centerX(), key.centerY(), t);
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, key.centerX(), key.centerY(), t + 30L);
+            t += 60L;
+        }
+        assertTrue("Case-only autocorrect must keep willAutocorrect=true", ui.lastWillAutocorrect);
+        assertEquals("москва", ui.lastVerbatimTyped);
+
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        t += 80L;
+        assertEquals("дом Москва ", editor.getFullText());
+
+        // 4. Finding #7: undo diverging between Backspace DOWN and UP hides stale next-word bar!
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(bsKey);
+        assertFalse("Next-word bar should be visible before fallback Backspace", ui.barHidden);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t);
+        editor.commitText("x", 1);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        assertTrue("Fallback Backspace must hide stale next-word bar immediately", ui.barHidden);
+    }
+
     // ---- Test Helpers ----
 
     private static List<Integer> codePointsOf(String text) {
@@ -1141,6 +1887,63 @@ public final class YandexT9InputStateMachineTest {
         }
     }
 
+    /**
+     * Simulates a host app or Gboard InputConnection sync calling {@link #finishComposingText()}
+     * after every single edit operation (reproducing the root cause of append-instead-of-replace).
+     */
+    private static final class HostStripsComposingEditor implements YandexT9InputController.TextEditorPort {
+        private final FakeTextEditor delegate = new FakeTextEditor();
+        int setComposingCount;
+        int deleteCount;
+
+        String getFullText() {
+            return delegate.getFullText();
+        }
+
+        @Override
+        public CharSequence getTextBeforeCursor(int n) {
+            return delegate.getTextBeforeCursor(n);
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            setComposingCount++;
+            boolean ok = delegate.setComposingText(text, newCursorPosition);
+            delegate.finishComposingText();
+            return ok;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            boolean ok = delegate.commitText(text, newCursorPosition);
+            delegate.finishComposingText();
+            return ok;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            return delegate.finishComposingText();
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            deleteCount++;
+            boolean ok = delegate.deleteSurroundingText(beforeLength, afterLength);
+            delegate.finishComposingText();
+            return ok;
+        }
+
+        @Override
+        public void beginBatchEdit() {
+            delegate.beginBatchEdit();
+        }
+
+        @Override
+        public void endBatchEdit() {
+            delegate.endBatchEdit();
+        }
+    }
+
     private static final class FakeEngine implements YandexT9InputController.EnginePort {
         private final Set<String> loadedLocales = new HashSet<>();
         YandexT9ProtoModels.SuggestionsResult nextQueryResult =
@@ -1152,6 +1955,7 @@ public final class YandexT9InputStateMachineTest {
         int lastCapMode;
         boolean lastAutocorrectEnabled = true;
         String lastAcceptedRecord = "";
+        String lastAcceptedLocale = "";
 
         FakeEngine(String... locales) {
             loadedLocales.addAll(Arrays.asList(locales));
@@ -1186,6 +1990,7 @@ public final class YandexT9InputStateMachineTest {
         @Override
         public void recordAcceptedWord(String locale, String typedWord, String acceptedWord,
                 String prevWord, boolean isSwipe) {
+            lastAcceptedLocale = locale != null ? locale : "";
             lastAcceptedRecord = typedWord + "->" + acceptedWord;
         }
 
@@ -1270,15 +2075,18 @@ public final class YandexT9InputStateMachineTest {
         boolean setupBannerShown;
         boolean barHidden;
         boolean lastWillAutocorrect;
+        String lastVerbatimTyped = "";
         String lastNeuroOriginal;
         String lastNeuroCorrected;
         List<YandexT9ProtoModels.SuggestionItem> lastSuggestions = Collections.emptyList();
 
         @Override
         public void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
-                boolean willAutocorrect, String neuroOriginal, String neuroCorrected) {
+                String verbatimTyped, boolean willAutocorrect,
+                String neuroOriginal, String neuroCorrected) {
             barHidden = false;
             lastSuggestions = suggestions != null ? suggestions : Collections.emptyList();
+            lastVerbatimTyped = verbatimTyped != null ? verbatimTyped : "";
             lastWillAutocorrect = willAutocorrect;
             lastNeuroOriginal = neuroOriginal;
             lastNeuroCorrected = neuroCorrected;

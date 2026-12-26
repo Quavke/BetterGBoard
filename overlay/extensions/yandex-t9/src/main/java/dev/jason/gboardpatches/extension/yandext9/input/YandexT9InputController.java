@@ -55,8 +55,9 @@ public final class YandexT9InputController {
     public static final int CAP_MODE_ALL_CAPS = 2;
 
     private static final int CONTEXT_LOOKBACK_CHARS = 256;
+    private static final int NEXT_WORD_TAIL_CHARS = 32;
     private static final int MAX_SWIPE_POINTS = 256;
-    private static final float SWIPE_DISTANCE_KEY_WIDTH_FACTOR = 0.85f;
+    private static final float SWIPE_DISTANCE_KEY_WIDTH_FACTOR = 0.55f;
     private static final int MIN_NEURO_WORDS = 3;
     private static final int MIN_NEURO_CHARS = 14;
     private static final int MAX_NEURO_CHARS = 240;
@@ -143,7 +144,8 @@ public final class YandexT9InputController {
 
     public interface UiPort {
         void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
-                boolean willAutocorrect, String neuroOriginal, String neuroCorrected);
+                String verbatimTyped, boolean willAutocorrect,
+                String neuroOriginal, String neuroCorrected);
 
         void showSetupBanner();
 
@@ -199,20 +201,19 @@ public final class YandexT9InputController {
         public boolean isCapWords() {
             return (inputType & TYPE_TEXT_FLAG_CAP_WORDS) != 0;
         }
-
-        public boolean isCapSentences() {
-            return (inputType & TYPE_TEXT_FLAG_CAP_SENTENCES) != 0;
-        }
     }
 
     private static final class AutocorrectionUndo {
         final String rawWord;
         final String committedWord;
+        final String trailingText;
         final int deleteLength;
 
-        AutocorrectionUndo(String rawWord, String committedWord, int deleteLength) {
+        AutocorrectionUndo(String rawWord, String committedWord, String trailingText,
+                int deleteLength) {
             this.rawWord = rawWord;
             this.committedWord = committedWord;
+            this.trailingText = trailingText != null ? trailingText : " ";
             this.deleteLength = deleteLength;
         }
     }
@@ -264,11 +265,17 @@ public final class YandexT9InputController {
     private String lastNeuroRequestedSentence = "";
     private String pendingNeuroOriginal;
     private String pendingNeuroCorrected;
+    private boolean showingNextWordBar;
+    private String lastNextWordContextTail = "";
+    private long lastCommitMonotonicMs;
+    private String lastBarLocale = "";
+    private boolean autoInsertedTrailingSpace;
 
     // Shift / Auto-Shift tracking (compensates for ACTION_CANCEL keeping Gboard Shift visually ON)
     private boolean userSingleShift;
     private boolean userCapsLock;
     private boolean shiftConsumedWhileLayoutShifted;
+    private boolean lastShiftTapEnabledShift;
     private long lastShiftTapTimeMs;
 
     // Active touch gesture state
@@ -370,6 +377,10 @@ public final class YandexT9InputController {
             lastSyncedLayoutHash = 0;
             lastSyncedLayoutId = "";
             resetComposingStateLocked();
+            clearNextWordBarStateLocked();
+            lastAutocorrection = null;
+            autoInsertedTrailingSpace = false;
+            lastCommitMonotonicMs = 0L;
             resetGestureStateLocked(true);
             resetShiftStateLocked();
             lastNeuroRequestedSentence = "";
@@ -397,9 +408,7 @@ public final class YandexT9InputController {
             }
             return;
         }
-        if (!restarting) {
-            ui.hideBar();
-        }
+        ui.hideBar();
     }
 
     public void onSelectionUpdated(int selectionStart, int selectionEnd, TextEditorPort editor) {
@@ -409,9 +418,15 @@ public final class YandexT9InputController {
             if (activeEditorField == null || !activeEditorField.isEligibleForT9()
                     || !settings.isEnabled()) {
                 resetComposingStateLocked();
+                clearNextWordBarStateLocked();
+                lastAutocorrection = null;
+                autoInsertedTrailingSpace = false;
                 hideBar = true;
             } else if (!settings.isCoreEngineReady()) {
                 resetComposingStateLocked();
+                clearNextWordBarStateLocked();
+                lastAutocorrection = null;
+                autoInsertedTrailingSpace = false;
                 if (!settings.isSetupBannerDismissed()) {
                     showBanner = true;
                 } else {
@@ -419,15 +434,18 @@ public final class YandexT9InputController {
                 }
             } else if (selectionStart < 0 || selectionStart != selectionEnd) {
                 resetComposingStateLocked();
+                clearNextWordBarStateLocked();
+                lastAutocorrection = null;
+                autoInsertedTrailingSpace = false;
                 hideBar = true;
             } else if (editor != null) {
+                long nowMs = monotonicClock.nowMs();
                 String currentComposing = composingWord.toString();
                 if (!currentComposing.isEmpty()) {
                     CharSequence before = safeTextBeforeCursor(
                             editor, currentComposing.length() + 4);
                     String beforeStr = before != null ? before.toString() : "";
                     boolean exactMatch = beforeStr.endsWith(currentComposing);
-                    long nowMs = monotonicClock.nowMs();
                     long elapsedSinceEdit = lastComposingEditMonotonicMs > 0L
                             ? (nowMs - lastComposingEditMonotonicMs) : Long.MAX_VALUE;
                     boolean withinGrace = elapsedSinceEdit >= 0L
@@ -438,13 +456,42 @@ public final class YandexT9InputController {
                             && isStaleComposingPrefix(beforeStr, currentComposing);
                     if (!exactMatch && !withinGrace && !stalePrefix) {
                         resetComposingStateLocked();
+                        clearNextWordBarStateLocked();
+                        autoInsertedTrailingSpace = false;
                         hideBar = true;
                     }
-                } else if (lastAutocorrection != null) {
-                    String expected = lastAutocorrection.committedWord + " ";
-                    CharSequence before = safeTextBeforeCursor(editor, expected.length() + 4);
-                    if (before == null || !before.toString().endsWith(expected)) {
-                        lastAutocorrection = null;
+                } else {
+                    long elapsedSinceCommit = lastCommitMonotonicMs > 0L
+                            ? (nowMs - lastCommitMonotonicMs) : Long.MAX_VALUE;
+                    boolean withinCommitGrace = elapsedSinceCommit >= 0L
+                            && elapsedSinceCommit < COMPOSING_SELECTION_GRACE_MS;
+
+                    if (lastAutocorrection != null) {
+                        String expected = lastAutocorrection.committedWord
+                                + lastAutocorrection.trailingText;
+                        CharSequence before = safeTextBeforeCursor(editor, expected.length() + 4);
+                        String beforeStr = before != null ? before.toString() : "";
+                        if (!beforeStr.endsWith(expected) && !withinCommitGrace) {
+                            lastAutocorrection = null;
+                        }
+                    }
+
+                    if (showingNextWordBar || pendingNeuroCorrected != null) {
+                        String beforeTail = safeTextBeforeCursor(
+                                editor, NEXT_WORD_TAIL_CHARS).toString();
+                        boolean editorEmpty = beforeTail.isEmpty();
+                        boolean contextDiverged = !withinCommitGrace
+                                && !beforeTail.equals(lastNextWordContextTail);
+                        if (editorEmpty || contextDiverged) {
+                            clearNextWordBarStateLocked();
+                            autoInsertedTrailingSpace = false;
+                            hideBar = true;
+                        }
+                    } else if (autoInsertedTrailingSpace && !withinCommitGrace) {
+                        String tail = safeTextBeforeCursor(editor, 2).toString();
+                        if (!tail.endsWith(" ")) {
+                            autoInsertedTrailingSpace = false;
+                        }
                     }
                 }
             }
@@ -462,6 +509,10 @@ public final class YandexT9InputController {
             lastSyncedLayoutHash = 0;
             lastSyncedLayoutId = "";
             resetComposingStateLocked();
+            clearNextWordBarStateLocked();
+            lastAutocorrection = null;
+            autoInsertedTrailingSpace = false;
+            lastCommitMonotonicMs = 0L;
             resetGestureStateLocked(true);
             resetShiftStateLocked();
             activeEditorField = null;
@@ -473,16 +524,58 @@ public final class YandexT9InputController {
         }
     }
 
+    /**
+     * Called when the user taps Gboard's native header buttons (e.g. toolbar {@code [⊞]} or voice
+     * mic {@code [🎙]}). Safely clears composing/next-word tracking without altering editor text
+     * and hides our candidate bar so Gboard's native toolbar uncovers cleanly.
+     */
+    public void onHeaderToolButtonTapped() {
+        synchronized (stateLock) {
+            resetComposingStateLocked();
+            clearNextWordBarStateLocked();
+            lastAutocorrection = null;
+            autoInsertedTrailingSpace = false;
+        }
+        ui.clearSwipeTrail();
+        ui.hideBar();
+    }
+
+    /**
+     * Called when the user dismisses the Neurocorrect banner ({@code ✕}). Clears the pending
+     * correction and restores current candidates (if any) or hides the candidate bar.
+     */
+    public void onNeurocorrectDismissed() {
+        List<YandexT9ProtoModels.SuggestionItem> currentSuggestions;
+        String verbatim;
+        boolean currentWillAutocorrect;
+        boolean hasSuggestions;
+        synchronized (stateLock) {
+            pendingNeuroOriginal = null;
+            pendingNeuroCorrected = null;
+            verbatim = composingWord.toString();
+            currentSuggestions = lastResult != null
+                    ? lastResult.suggestions
+                    : Collections.<YandexT9ProtoModels.SuggestionItem>emptyList();
+            hasSuggestions = !currentSuggestions.isEmpty()
+                    && (!verbatim.isEmpty() || showingNextWordBar);
+            currentWillAutocorrect = resolveAutocorrectCandidateLocked() != null;
+            if (!hasSuggestions) {
+                clearNextWordBarStateLocked();
+            }
+        }
+        if (hasSuggestions) {
+            ui.showCandidates(currentSuggestions, verbatim, currentWillAutocorrect, null, null);
+        } else {
+            ui.hideBar();
+        }
+    }
+
     public void onSetupBannerDismissed() {
         settings.dismissSetupBanner();
         ui.hideBar();
     }
 
     public void onSetupDownloadClicked() {
-        ui.openSetupActivity();
-    }
-
-    public void onSettingsClicked() {
         ui.openSetupActivity();
     }
 
@@ -564,6 +657,13 @@ public final class YandexT9InputController {
                                 + GboardKeyLayoutInspector.MIN_ALPHABETIC_LETTER_KEYS
                                 + " keys=" + layout.keys.size()
                                 + " locale=" + layout.locale);
+                synchronized (stateLock) {
+                    resetComposingStateLocked();
+                    clearNextWordBarStateLocked();
+                    lastAutocorrection = null;
+                    autoInsertedTrailingSpace = false;
+                }
+                ui.hideBar();
             }
             if (actionMasked == ACTION_DOWN || actionMasked == ACTION_CANCEL) {
                 resetGestureAndTrail(true);
@@ -620,13 +720,15 @@ public final class YandexT9InputController {
                 consumed = handleActionPointerDown(layout, editor, pointerId, x, y, eventTimeMs);
                 break;
             case ACTION_MOVE:
-                consumed = handleActionMove(layout, pointerId, x, y, eventTimeMs);
+                consumed = handleActionMove(layout, editor, pointerId, x, y, eventTimeMs);
                 break;
             case ACTION_UP:
                 consumed = handleActionUp(layout, editor, x, y, eventTimeMs, true);
                 break;
             case ACTION_POINTER_UP:
-                if (pointerId != activePointerId) {
+                if (gestureDelegatedToStock) {
+                    consumed = false;
+                } else if (pointerId != activePointerId) {
                     consumed = gestureConsumed;
                 } else {
                     consumed = handleActionUp(layout, editor, x, y, eventTimeMs, false);
@@ -637,7 +739,7 @@ public final class YandexT9InputController {
                 consumed = false;
                 break;
             default:
-                consumed = gestureConsumed;
+                consumed = !gestureDelegatedToStock && gestureConsumed;
                 break;
         }
         if (consumed) {
@@ -667,20 +769,30 @@ public final class YandexT9InputController {
         }
 
         if (!rawWord.isEmpty()) {
-            editor.commitText(candidateText + " ", 1);
+            String before = safeTextBeforeCursor(editor, rawWord.length() + 4).toString();
+            if (candidateText.equals(rawWord) && before.endsWith(rawWord)) {
+                editor.finishComposingText();
+                editor.commitText(" ", 1);
+            } else if (!replaceEditorSuffix(editor, rawWord, candidateText + " ")) {
+                CharSequence curBefore = safeTextBeforeCursor(editor, 8);
+                boolean needsLeadingSpace = needsLeadingSpaceBeforeWord(curBefore);
+                editor.finishComposingText();
+                editor.commitText((needsLeadingSpace ? " " : "") + candidateText + " ", 1);
+            }
         } else {
             CharSequence before = safeTextBeforeCursor(editor, 8);
             boolean needsLeadingSpace = needsLeadingSpaceBeforeWord(before);
+            editor.finishComposingText();
             editor.commitText((needsLeadingSpace ? " " : "") + candidateText + " ", 1);
         }
 
-        if (engine != null) {
-            engine.recordAcceptedWord(locale, rawWord, candidateText, prevWord, wasSwipe);
-        }
+        recordAcceptedWordRouted(locale, rawWord, candidateText, prevWord, wasSwipe);
 
         synchronized (stateLock) {
             resetComposingStateLocked();
             lastAutocorrection = null;
+            autoInsertedTrailingSpace = true;
+            lastCommitMonotonicMs = monotonicClock.nowMs();
         }
 
         refreshNextWordPredictions(locale, pkgName, editor);
@@ -725,8 +837,10 @@ public final class YandexT9InputController {
 
         synchronized (stateLock) {
             resetComposingStateLocked();
-            pendingNeuroOriginal = null;
-            pendingNeuroCorrected = null;
+            clearNextWordBarStateLocked();
+            lastAutocorrection = null;
+            autoInsertedTrailingSpace = false;
+            lastCommitMonotonicMs = monotonicClock.nowMs();
             lastNeuroRequestedSentence = correctedSentence;
         }
         ui.hideBar();
@@ -751,6 +865,7 @@ public final class YandexT9InputController {
                 userSingleShift = false;
                 userCapsLock = false;
                 shiftConsumedWhileLayoutShifted = false;
+                lastShiftTapEnabledShift = false;
             }
         }
 
@@ -763,6 +878,7 @@ public final class YandexT9InputController {
             case LETTER:
                 synchronized (stateLock) {
                     lastShiftTapTimeMs = 0L;
+                    lastShiftTapEnabledShift = false;
                 }
                 visitedLetterKeys.add(downKey);
                 swipePoints.add(new YandexT9ProtoModels.TouchPoint(
@@ -773,8 +889,12 @@ public final class YandexT9InputController {
             case SPACE:
                 synchronized (stateLock) {
                     lastShiftTapTimeMs = 0L;
+                    lastShiftTapEnabledShift = false;
                 }
                 if (getComposingWord().isEmpty()) {
+                    synchronized (stateLock) {
+                        autoInsertedTrailingSpace = false;
+                    }
                     gestureDelegatedToStock = true;
                 }
                 return false;
@@ -782,10 +902,18 @@ public final class YandexT9InputController {
             case BACKSPACE:
                 synchronized (stateLock) {
                     lastShiftTapTimeMs = 0L;
+                    lastShiftTapEnabledShift = false;
                 }
                 if (getComposingWord().isEmpty() && !canUndoLastAutocorrection(editor)) {
+                    boolean hideStaleBar;
                     synchronized (stateLock) {
                         lastAutocorrection = null;
+                        autoInsertedTrailingSpace = false;
+                        hideStaleBar = showingNextWordBar || pendingNeuroCorrected != null;
+                        clearNextWordBarStateLocked();
+                    }
+                    if (hideStaleBar) {
+                        ui.hideBar();
                     }
                     gestureDelegatedToStock = true;
                 }
@@ -794,36 +922,72 @@ public final class YandexT9InputController {
             case SHIFT:
                 // Track single-shot Shift vs double-tap Caps Lock; let stock handle Shift visuals.
                 synchronized (stateLock) {
-                    if (userCapsLock) {
-                        userCapsLock = false;
-                        userSingleShift = false;
-                        shiftConsumedWhileLayoutShifted = false;
-                        lastShiftTapTimeMs = 0L;
-                    } else if (lastShiftTapTimeMs > 0L
-                            && (eventTimeMs - lastShiftTapTimeMs) >= 0L
-                            && (eventTimeMs - lastShiftTapTimeMs) <= DOUBLE_TAP_SHIFT_MS) {
-                        userCapsLock = true;
-                        userSingleShift = false;
-                        shiftConsumedWhileLayoutShifted = false;
-                        lastShiftTapTimeMs = 0L;
-                    } else {
-                        userSingleShift = true;
-                        shiftConsumedWhileLayoutShifted = false;
-                        lastShiftTapTimeMs = eventTimeMs;
-                    }
+                    applyShiftTapLocked(layout, eventTimeMs);
                 }
                 gestureDelegatedToStock = true;
                 return false;
 
-            case ENTER:
             case OTHER:
-            default:
                 synchronized (stateLock) {
                     lastShiftTapTimeMs = 0L;
+                    lastShiftTapEnabledShift = false;
+                }
+                if (isClausePunctuation(downKey.primaryText)
+                        && shouldInterceptClausePunctuation(editor)) {
+                    // Defer interception to ACTION_UP so long-press punctuation popups still work.
+                    return false;
                 }
                 finalizeComposingBeforeStockControlKey(editor);
                 gestureDelegatedToStock = true;
                 return false;
+
+            case ENTER:
+            default:
+                synchronized (stateLock) {
+                    lastShiftTapTimeMs = 0L;
+                    lastShiftTapEnabledShift = false;
+                }
+                finalizeComposingBeforeStockControlKey(editor);
+                gestureDelegatedToStock = true;
+                return false;
+        }
+    }
+
+    private void applyShiftTapLocked(GboardKeyLayoutInspector.LayoutSnapshot layout,
+            long eventTimeMs) {
+        if (userCapsLock) {
+            userCapsLock = false;
+            userSingleShift = false;
+            shiftConsumedWhileLayoutShifted = true;
+            lastShiftTapEnabledShift = false;
+            lastShiftTapTimeMs = 0L;
+            return;
+        }
+        if (lastShiftTapEnabledShift
+                && lastShiftTapTimeMs > 0L
+                && (eventTimeMs - lastShiftTapTimeMs) >= 0L
+                && (eventTimeMs - lastShiftTapTimeMs) <= DOUBLE_TAP_SHIFT_MS) {
+            userCapsLock = true;
+            userSingleShift = false;
+            shiftConsumedWhileLayoutShifted = false;
+            lastShiftTapEnabledShift = false;
+            lastShiftTapTimeMs = 0L;
+            return;
+        }
+        boolean autoShiftActive = layout != null && layout.shifted
+                && !shiftConsumedWhileLayoutShifted
+                && !userSingleShift;
+        if (autoShiftActive || userSingleShift) {
+            // Turning Shift/Auto-Shift OFF must NEVER seed a double-tap Caps Lock promotion.
+            userSingleShift = false;
+            shiftConsumedWhileLayoutShifted = true;
+            lastShiftTapEnabledShift = false;
+            lastShiftTapTimeMs = 0L;
+        } else {
+            userSingleShift = true;
+            shiftConsumedWhileLayoutShifted = false;
+            lastShiftTapEnabledShift = true;
+            lastShiftTapTimeMs = eventTimeMs;
         }
     }
 
@@ -844,45 +1008,67 @@ public final class YandexT9InputController {
                 gestureConsumed = true;
             }
             handleLetterTap(downKey, downX, downY, eventTimeMs, layout, editor);
-            armSecondaryPointer(layout, editor, newPointerId, newX, newY, eventTimeMs);
-            return true;
+            return armSecondaryPointer(layout, editor, newPointerId, newX, newY, eventTimeMs);
         }
         if (gestureConsumed && downKey == null) {
             // Subsequent tap while an earlier pointer stays down after Gboard was cancelled.
-            armSecondaryPointer(layout, editor, newPointerId, newX, newY, eventTimeMs);
-            return true;
+            return armSecondaryPointer(layout, editor, newPointerId, newX, newY, eventTimeMs);
         }
         return gestureConsumed;
     }
 
-    private void armSecondaryPointer(GboardKeyLayoutInspector.LayoutSnapshot layout,
+    private boolean armSecondaryPointer(GboardKeyLayoutInspector.LayoutSnapshot layout,
             TextEditorPort editor, int newPointerId, float newX, float newY, long eventTimeMs) {
         GboardKeyLayoutInspector.KeyInfo secondKey = layout.findKeyAt(newX, newY);
+        swiping = false;
+        visitedLetterKeys.clear();
+        swipePoints.clear();
+        if (secondKey != null && secondKey.kind == GboardKeyLayoutInspector.KeyKind.SHIFT) {
+            synchronized (stateLock) {
+                applyShiftTapLocked(layout, eventTimeMs);
+            }
+            activePointerId = -1;
+            downKey = null;
+            gestureConsumed = false;
+            gestureDelegatedToStock = true;
+            return false;
+        }
+        if (secondKey != null && secondKey.kind == GboardKeyLayoutInspector.KeyKind.OTHER
+                && !isPrintableControlText(secondKey.primaryText)) {
+            finalizeComposingBeforeStockControlKey(editor);
+            activePointerId = -1;
+            downKey = null;
+            gestureConsumed = false;
+            gestureDelegatedToStock = true;
+            return false;
+        }
+
         activePointerId = newPointerId;
         downX = newX;
         downY = newY;
         // Preserve gestureDownTimeMs for synthetic ACTION_CANCEL; only update pointerDownTimeMs.
         pointerDownTimeMs = eventTimeMs;
         downKey = secondKey;
-        swiping = false;
         swipeStartedShifted = layout.shifted;
-        visitedLetterKeys.clear();
-        swipePoints.clear();
         if (secondKey == null) {
-            return;
+            return true;
         }
         if (secondKey.kind == GboardKeyLayoutInspector.KeyKind.LETTER) {
             visitedLetterKeys.add(secondKey);
             swipePoints.add(new YandexT9ProtoModels.TouchPoint(
                     Math.round(newX), Math.round(newY), 0, newPointerId));
-        } else if (secondKey.kind == GboardKeyLayoutInspector.KeyKind.ENTER
-                || secondKey.kind == GboardKeyLayoutInspector.KeyKind.OTHER) {
+        } else if (secondKey.kind == GboardKeyLayoutInspector.KeyKind.ENTER) {
+            finalizeComposingBeforeStockControlKey(editor);
+        } else if (secondKey.kind == GboardKeyLayoutInspector.KeyKind.OTHER
+                && !(isClausePunctuation(secondKey.primaryText)
+                        && shouldInterceptClausePunctuation(editor))) {
             finalizeComposingBeforeStockControlKey(editor);
         }
+        return true;
     }
 
     private boolean handleActionMove(GboardKeyLayoutInspector.LayoutSnapshot layout,
-            int pointerId, float x, float y, long eventTimeMs) {
+            TextEditorPort editor, int pointerId, float x, float y, long eventTimeMs) {
         if (!gestureActive || gestureDelegatedToStock) {
             return false;
         }
@@ -896,11 +1082,14 @@ public final class YandexT9InputController {
         float dist = (float) Math.hypot(dx, dy);
 
         if (downKey.kind == GboardKeyLayoutInspector.KeyKind.SPACE) {
-            if (!gestureConsumed && (Math.abs(dx) > touchSlopPx || elapsed >= longPressTimeoutMs)) {
+            if (!gestureConsumed && ((Math.abs(dx) > touchSlopPx && Math.abs(dx) > Math.abs(dy))
+                    || elapsed >= longPressTimeoutMs)) {
                 // Delegate to preserve Spacebar Cursor Trackpad and language switcher long-press.
                 synchronized (stateLock) {
                     resetComposingStateLocked();
+                    clearNextWordBarStateLocked();
                     lastAutocorrection = null;
+                    autoInsertedTrailingSpace = false;
                 }
                 ui.hideBar();
                 gestureDelegatedToStock = true;
@@ -913,8 +1102,20 @@ public final class YandexT9InputController {
                 // Delegate to preserve swipe-to-delete and hold-to-repeat Backspace.
                 synchronized (stateLock) {
                     resetComposingStateLocked();
+                    clearNextWordBarStateLocked();
                     lastAutocorrection = null;
+                    autoInsertedTrailingSpace = false;
                 }
+                ui.hideBar();
+                gestureDelegatedToStock = true;
+            }
+            return gestureConsumed;
+        }
+
+        if (downKey.kind == GboardKeyLayoutInspector.KeyKind.OTHER
+                && isClausePunctuation(downKey.primaryText)) {
+            if (!gestureConsumed && (dist > touchSlopPx || elapsed >= longPressTimeoutMs)) {
+                finalizeComposingBeforeStockControlKey(editor);
                 gestureDelegatedToStock = true;
             }
             return gestureConsumed;
@@ -935,7 +1136,8 @@ public final class YandexT9InputController {
         }
 
         if (elapsed >= longPressTimeoutMs) {
-            // Preserve Gboard Long-Press Editing Shortcuts and popup accents.
+            // Preserve Gboard Long-Press Editing Shortcuts and popup accents (e.g. 'е'->'ё').
+            finalizeComposingBeforeStockControlKey(editor);
             gestureDelegatedToStock = true;
             return false;
         }
@@ -976,11 +1178,14 @@ public final class YandexT9InputController {
 
         long elapsed = Math.max(0L, eventTimeMs - pointerDownTimeMs);
         if (!gestureConsumed && elapsed >= longPressTimeoutMs) {
+            finalizeComposingBeforeStockControlKey(editor);
             resetGestureAndTrail(true);
             return false;
         }
 
         GboardKeyLayoutInspector.KeyInfo key = downKey;
+        float tapX = downX;
+        float tapY = downY;
         boolean wasSwiping = swiping;
         boolean wasConsumed = gestureConsumed;
         long cancelDownTime = gestureDownTimeMs;
@@ -1002,16 +1207,20 @@ public final class YandexT9InputController {
             if (!wasConsumed) {
                 ui.dispatchSyntheticCancel(cancelDownTime);
             }
-            handleLetterTap(key, x, y, eventTimeMs, layout, editor);
+            handleLetterTap(key, tapX, tapY, eventTimeMs, layout, editor);
             return true;
         }
 
         if (key.kind == GboardKeyLayoutInspector.KeyKind.SPACE) {
             finishPointerLifecycle(isFinalUp);
             if (getComposingWord().isEmpty()) {
+                synchronized (stateLock) {
+                    autoInsertedTrailingSpace = false;
+                }
                 if (!wasConsumed) {
                     return false;
                 }
+                editor.finishComposingText();
                 editor.commitText(" ", 1);
                 return true;
             }
@@ -1029,10 +1238,14 @@ public final class YandexT9InputController {
             if (!hasComposing && !validUndo) {
                 synchronized (stateLock) {
                     lastAutocorrection = null;
+                    autoInsertedTrailingSpace = false;
+                    clearNextWordBarStateLocked();
                 }
+                ui.hideBar();
                 if (!wasConsumed) {
                     return false;
                 }
+                editor.finishComposingText();
                 editor.deleteSurroundingText(1, 0);
                 return true;
             }
@@ -1040,6 +1253,17 @@ public final class YandexT9InputController {
                 ui.dispatchSyntheticCancel(cancelDownTime);
             }
             handleBackspaceTap(layout, editor, true);
+            return true;
+        }
+
+        if (key.kind == GboardKeyLayoutInspector.KeyKind.OTHER
+                && isClausePunctuation(key.primaryText)
+                && shouldInterceptClausePunctuation(editor)) {
+            finishPointerLifecycle(isFinalUp);
+            if (!wasConsumed) {
+                ui.dispatchSyntheticCancel(cancelDownTime);
+            }
+            handleClausePunctuationTap(key.primaryText, layout, editor);
             return true;
         }
 
@@ -1055,6 +1279,10 @@ public final class YandexT9InputController {
                 finalizeComposingBeforeStockControlKey(editor);
                 editor.commitText(key.primaryText, 1);
                 return true;
+            }
+            if (key.kind == GboardKeyLayoutInspector.KeyKind.SHIFT
+                    || key.kind == GboardKeyLayoutInspector.KeyKind.OTHER) {
+                return false;
             }
             return true;
         }
@@ -1092,9 +1320,140 @@ public final class YandexT9InputController {
         if (undo == null || editor == null) {
             return false;
         }
-        String expected = undo.committedWord + " ";
+        String expected = undo.committedWord + undo.trailingText;
         CharSequence before = safeTextBeforeCursor(editor, undo.deleteLength + 4);
         return before != null && before.toString().endsWith(expected);
+    }
+
+    private boolean replaceEditorSuffix(TextEditorPort editor, String expectedOld, String newText) {
+        if (editor == null) {
+            return false;
+        }
+        editor.beginBatchEdit();
+        try {
+            editor.finishComposingText();
+            if (expectedOld != null && !expectedOld.isEmpty()) {
+                String before = safeTextBeforeCursor(editor, expectedOld.length() + 4).toString();
+                boolean matched = before.endsWith(expectedOld)
+                        || (before.length() >= expectedOld.length()
+                                && before.substring(before.length() - expectedOld.length())
+                                        .equalsIgnoreCase(expectedOld));
+                if (!matched) {
+                    return false;
+                }
+                if (!editor.deleteSurroundingText(expectedOld.length(), 0)) {
+                    return false;
+                }
+            }
+            if (newText != null && !newText.isEmpty()) {
+                editor.commitText(newText, 1);
+            }
+            return true;
+        } finally {
+            editor.endBatchEdit();
+        }
+    }
+
+    private static boolean isClausePunctuation(String text) {
+        if (text == null || text.length() != 1) {
+            return false;
+        }
+        char c = text.charAt(0);
+        return c == '.' || c == ',' || c == '!' || c == '?' || c == ':' || c == ';';
+    }
+
+    private String resolveAutocorrectCandidateLocked() {
+        if (composingWord.length() == 0
+                || composingWasSwipe
+                || suppressAutocorrectForCurrentWord
+                || !settings.isAutocorrectEnabled()
+                || lastResult == null
+                || !lastResult.willAutocorrect
+                || lastResult.suggestions.isEmpty()) {
+            return null;
+        }
+        YandexT9ProtoModels.SuggestionItem top = lastResult.suggestions.get(0);
+        if (top == null || top.text == null || top.text.isEmpty()) {
+            return null;
+        }
+        if (composingWord.toString().equals(top.text)) {
+            return null;
+        }
+        return top.text;
+    }
+
+    private boolean shouldInterceptClausePunctuation(TextEditorPort editor) {
+        boolean hasComposingAutocorrect;
+        boolean checkAutoSpace;
+        synchronized (stateLock) {
+            hasComposingAutocorrect = resolveAutocorrectCandidateLocked() != null;
+            checkAutoSpace = !hasComposingAutocorrect
+                    && autoInsertedTrailingSpace
+                    && composingWord.length() == 0;
+        }
+        if (hasComposingAutocorrect) {
+            return true;
+        }
+        return checkAutoSpace && safeTextBeforeCursor(editor, 2).toString().endsWith(" ");
+    }
+
+    private void handleClausePunctuationTap(String punct,
+            GboardKeyLayoutInspector.LayoutSnapshot layout, TextEditorPort editor) {
+        String raw = "";
+        String committed = "";
+        String prevWord = "";
+        boolean applyAutocorrect = false;
+        boolean stripAutoSpace = false;
+
+        synchronized (stateLock) {
+            String candidate0 = resolveAutocorrectCandidateLocked();
+            if (candidate0 != null) {
+                raw = composingWord.toString();
+                committed = candidate0;
+                prevWord = lastPrevWord;
+                applyAutocorrect = true;
+                resetComposingStateLocked();
+                clearNextWordBarStateLocked();
+                autoInsertedTrailingSpace = false;
+                lastAutocorrection = new AutocorrectionUndo(
+                        raw, committed, punct, committed.length() + punct.length());
+                lastCommitMonotonicMs = monotonicClock.nowMs();
+            } else if (autoInsertedTrailingSpace && composingWord.length() == 0) {
+                stripAutoSpace = true;
+                clearNextWordBarStateLocked();
+                autoInsertedTrailingSpace = false;
+                lastAutocorrection = null;
+                lastCommitMonotonicMs = monotonicClock.nowMs();
+            }
+        }
+
+        if (applyAutocorrect) {
+            if (!replaceEditorSuffix(editor, raw, committed + punct)) {
+                editor.finishComposingText();
+                editor.commitText(punct, 1);
+                synchronized (stateLock) {
+                    lastAutocorrection = null;
+                }
+                committed = raw;
+            }
+            recordAcceptedWordRouted(layout.locale, raw, committed, prevWord, false);
+            ui.hideBar();
+            maybeRequestNeurocorrect(editor);
+            return;
+        }
+
+        if (stripAutoSpace) {
+            if (!replaceEditorSuffix(editor, " ", punct)) {
+                editor.finishComposingText();
+                editor.commitText(punct, 1);
+            }
+            ui.hideBar();
+            maybeRequestNeurocorrect(editor);
+            return;
+        }
+
+        finalizeComposingBeforeStockControlKey(editor);
+        editor.commitText(punct, 1);
     }
 
     private static boolean isPrintableControlText(String text) {
@@ -1133,8 +1492,11 @@ public final class YandexT9InputController {
             }
         }
         if (prevSwipedToCommit != null) {
-            editor.commitText(prevSwipedToCommit + " ", 1);
-            engine.recordAcceptedWord(layout.locale, "", prevSwipedToCommit, prevWordForSwipe, true);
+            editor.finishComposingText();
+            if (needsLeadingSpaceBeforeWord(safeTextBeforeCursor(editor, 8))) {
+                editor.commitText(" ", 1);
+            }
+            recordAcceptedWordRouted(layout.locale, "", prevSwipedToCommit, prevWordForSwipe, true);
         }
 
         boolean startingNewWord;
@@ -1149,6 +1511,7 @@ public final class YandexT9InputController {
         }
 
         String typedNow;
+        String committedChar;
         List<YandexT9ProtoModels.TouchPoint> tapPointsSnapshot;
         String pkgName;
         int capMode;
@@ -1162,6 +1525,7 @@ public final class YandexT9InputController {
                 userSingleShift = false;
                 userCapsLock = false;
                 shiftConsumedWhileLayoutShifted = false;
+                lastShiftTapEnabledShift = false;
                 effectiveUppercase = fieldCapChars;
             } else if (userCapsLock || fieldCapChars) {
                 effectiveUppercase = true;
@@ -1181,17 +1545,17 @@ public final class YandexT9InputController {
                 effectiveUppercase = false;
             }
 
-            String ch = resolveCasedLetter(rawCh, key.charCode, effectiveUppercase);
+            committedChar = resolveCasedLetter(rawCh, key.charCode, effectiveUppercase);
 
             if (composingWord.length() == 0) {
                 composingStartTimeMs = eventTimeMs;
                 composingTapPoints.clear();
                 suppressAutocorrectForCurrentWord = false;
             }
+            clearNextWordBarStateLocked();
+            autoInsertedTrailingSpace = false;
             lastAutocorrection = null;
-            pendingNeuroOriginal = null;
-            pendingNeuroCorrected = null;
-            composingWord.append(ch);
+            composingWord.append(committedChar);
             int relMs = (int) Math.max(0L, Math.min(Integer.MAX_VALUE,
                     eventTimeMs - composingStartTimeMs));
             composingTapPoints.add(new YandexT9ProtoModels.TouchPoint(
@@ -1203,7 +1567,9 @@ public final class YandexT9InputController {
             lastComposingEditMonotonicMs = monotonicClock.nowMs();
         }
 
-        editor.setComposingText(typedNow, 1);
+        // Commit ONLY the single typed character so host/Gboard finishComposingText() can never
+        // cause setComposingText() append-duplication.
+        editor.commitText(committedChar, 1);
 
         ContextWindow ctx = extractContext(
                 safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), typedNow);
@@ -1215,15 +1581,13 @@ public final class YandexT9InputController {
         synchronized (stateLock) {
             lastResult = result;
             lastPrevWord = ctx.lastPrevWord();
-            willAutocorrect = settings.isAutocorrectEnabled()
-                    && !suppressAutocorrectForCurrentWord
-                    && result.willAutocorrect
-                    && !result.suggestions.isEmpty();
+            lastBarLocale = layout.locale != null ? layout.locale : "";
+            willAutocorrect = resolveAutocorrectCandidateLocked() != null;
         }
         if (result.suggestions.isEmpty()) {
             ui.hideBar();
         } else {
-            ui.showCandidates(result.suggestions, willAutocorrect, null, null);
+            ui.showCandidates(result.suggestions, typedNow, willAutocorrect, null, null);
         }
     }
 
@@ -1234,7 +1598,7 @@ public final class YandexT9InputController {
             return;
         }
 
-        // If user had a previous composing word, commit it with a trailing space first.
+        // If user had a previous composing word, finalize and add a separating space without re-committing it.
         String prevComposing = null;
         boolean prevWasSwipe = false;
         String prevWord = "";
@@ -1245,13 +1609,16 @@ public final class YandexT9InputController {
                 prevWord = lastPrevWord;
                 resetComposingStateLocked();
             }
+            clearNextWordBarStateLocked();
+            autoInsertedTrailingSpace = false;
             lastAutocorrection = null;
-            pendingNeuroOriginal = null;
-            pendingNeuroCorrected = null;
         }
         if (prevComposing != null) {
-            editor.commitText(prevComposing + " ", 1);
-            engine.recordAcceptedWord(layout.locale, prevComposing, prevComposing, prevWord, prevWasSwipe);
+            editor.finishComposingText();
+            if (needsLeadingSpaceBeforeWord(safeTextBeforeCursor(editor, 8))) {
+                editor.commitText(" ", 1);
+            }
+            recordAcceptedWordRouted(layout.locale, prevComposing, prevComposing, prevWord, prevWasSwipe);
         }
 
         CharSequence beforeCursor = safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS);
@@ -1285,25 +1652,34 @@ public final class YandexT9InputController {
             return;
         }
 
-        String topWord = result.suggestions.get(0).text;
-        if (topWord == null || topWord.isEmpty()) {
+        List<YandexT9ProtoModels.SuggestionItem> displaySuggestions =
+                applyCapModeToSuggestions(result.suggestions, swipeCapMode);
+        if (displaySuggestions == null || displaySuggestions.isEmpty()
+                || displaySuggestions.get(0) == null
+                || displaySuggestions.get(0).text == null
+                || displaySuggestions.get(0).text.isEmpty()) {
+            ui.hideBar();
             return;
         }
-        if (swipeCapMode == CAP_MODE_ALL_CAPS) {
-            topWord = topWord.toUpperCase(java.util.Locale.ROOT);
-        } else if (swipeCapMode == CAP_MODE_FIRST_UPPER) {
-            topWord = capitalizeFirstCodePoint(topWord);
-        }
+        YandexT9ProtoModels.SuggestionsResult displayResult =
+                new YandexT9ProtoModels.SuggestionsResult(
+                        displaySuggestions,
+                        result.willAutocorrect,
+                        result.emojis,
+                        result.isBlocked);
+
+        String topWord = displaySuggestions.get(0).text;
 
         synchronized (stateLock) {
             lastComposingEditMonotonicMs = monotonicClock.nowMs();
         }
         editor.beginBatchEdit();
         try {
+            editor.finishComposingText();
             if (needsLeadingSpaceBeforeWord(beforeCursor)) {
                 editor.commitText(" ", 1);
             }
-            editor.setComposingText(topWord, 1);
+            editor.commitText(topWord, 1);
         } finally {
             editor.endBatchEdit();
         }
@@ -1314,12 +1690,13 @@ public final class YandexT9InputController {
             composingTapPoints.clear();
             composingWasSwipe = true;
             suppressAutocorrectForCurrentWord = false;
-            lastResult = result;
+            lastResult = displayResult;
             lastPrevWord = ctx.lastPrevWord();
+            lastBarLocale = layout.locale != null ? layout.locale : "";
             lastComposingEditMonotonicMs = monotonicClock.nowMs();
         }
 
-        ui.showCandidates(result.suggestions, false, null, null);
+        ui.showCandidates(displaySuggestions, topWord, false, null, null);
     }
 
     private void handleSpaceTap(GboardKeyLayoutInspector.LayoutSnapshot layout,
@@ -1337,29 +1714,36 @@ public final class YandexT9InputController {
             prevWord = lastPrevWord;
             pkgName = activeEditorField != null ? activeEditorField.packageName : "";
 
-            boolean shouldAutocorrect = !wasSwipe
-                    && !suppressAutocorrectForCurrentWord
-                    && settings.isAutocorrectEnabled()
-                    && lastResult != null
-                    && lastResult.willAutocorrect
-                    && !lastResult.suggestions.isEmpty()
-                    && lastResult.suggestions.get(0).text != null
-                    && !lastResult.suggestions.get(0).text.isEmpty();
-
-            String candidate0 = shouldAutocorrect ? lastResult.suggestions.get(0).text : raw;
-            autoApplied = shouldAutocorrect && !raw.equals(candidate0);
+            String candidate0 = resolveAutocorrectCandidateLocked();
+            autoApplied = candidate0 != null;
             committed = autoApplied ? candidate0 : raw;
 
             resetComposingStateLocked();
+            autoInsertedTrailingSpace = false;
+            lastCommitMonotonicMs = monotonicClock.nowMs();
             if (autoApplied) {
-                lastAutocorrection = new AutocorrectionUndo(raw, committed, committed.length() + 1);
+                lastAutocorrection = new AutocorrectionUndo(
+                        raw, committed, " ", committed.length() + 1);
             } else {
                 lastAutocorrection = null;
             }
         }
 
-        editor.commitText(committed + " ", 1);
-        engine.recordAcceptedWord(layout.locale, raw, committed, prevWord, wasSwipe);
+        if (autoApplied) {
+            if (!replaceEditorSuffix(editor, raw, committed + " ")) {
+                // Editor diverged externally: ONLY commit space, NEVER duplicate raw.
+                editor.finishComposingText();
+                editor.commitText(" ", 1);
+                synchronized (stateLock) {
+                    lastAutocorrection = null;
+                }
+                committed = raw;
+            }
+        } else {
+            editor.finishComposingText();
+            editor.commitText(" ", 1);
+        }
+        recordAcceptedWordRouted(layout.locale, raw, committed, prevWord, wasSwipe);
 
         refreshNextWordPredictions(layout.locale, pkgName, editor);
         maybeRequestNeurocorrect(editor);
@@ -1373,28 +1757,23 @@ public final class YandexT9InputController {
         }
 
         if (undo != null) {
-            CharSequence before = safeTextBeforeCursor(editor, undo.deleteLength + 4);
-            String expected = undo.committedWord + " ";
-            if (before != null && before.toString().endsWith(expected)) {
-                editor.beginBatchEdit();
-                try {
-                    editor.deleteSurroundingText(undo.deleteLength, 0);
-                    editor.setComposingText(undo.rawWord, 1);
-                } finally {
-                    editor.endBatchEdit();
-                }
-
+            String expected = undo.committedWord + undo.trailingText;
+            if (replaceEditorSuffix(editor, expected, undo.rawWord)) {
                 String pkgName;
                 int capMode;
                 synchronized (stateLock) {
                     lastAutocorrection = null;
+                    autoInsertedTrailingSpace = false;
+                    clearNextWordBarStateLocked();
                     composingWord.setLength(0);
                     composingWord.append(undo.rawWord);
                     composingTapPoints.clear();
                     composingWasSwipe = false;
                     suppressAutocorrectForCurrentWord = true;
                     pkgName = activeEditorField != null ? activeEditorField.packageName : "";
-                    capMode = computeCapMode(undo.rawWord, userCapsLock);
+                    boolean fieldCapChars = activeEditorField != null
+                            && activeEditorField.isCapCharacters();
+                    capMode = computeCapMode(undo.rawWord, userCapsLock || fieldCapChars);
                     lastComposingEditMonotonicMs = monotonicClock.nowMs();
                 }
 
@@ -1408,40 +1787,52 @@ public final class YandexT9InputController {
                 synchronized (stateLock) {
                     lastResult = result;
                     lastPrevWord = ctx.lastPrevWord();
+                    lastBarLocale = layout.locale != null ? layout.locale : "";
                 }
                 if (result.suggestions.isEmpty()) {
                     ui.hideBar();
                 } else {
-                    ui.showCandidates(result.suggestions, false, null, null);
+                    ui.showCandidates(result.suggestions, undo.rawWord, false, null, null);
                 }
                 return;
             }
             boolean hasComposing;
             synchronized (stateLock) {
                 lastAutocorrection = null;
+                autoInsertedTrailingSpace = false;
                 hasComposing = composingWord.length() > 0;
+                if (!hasComposing) {
+                    clearNextWordBarStateLocked();
+                }
             }
             if (!hasComposing) {
                 if (deleteCharFallbackIfEmpty) {
+                    editor.finishComposingText();
                     editor.deleteSurroundingText(1, 0);
                 }
+                ui.hideBar();
                 return;
             }
         }
 
         boolean wasSwipe;
+        String prevComposing;
         String remaining;
+        int deletedLen = 0;
         List<YandexT9ProtoModels.TouchPoint> tapPointsSnapshot;
         String pkgName;
         synchronized (stateLock) {
             wasSwipe = composingWasSwipe;
+            prevComposing = composingWord.toString();
             pkgName = activeEditorField != null ? activeEditorField.packageName : "";
+            autoInsertedTrailingSpace = false;
             if (wasSwipe) {
                 resetComposingStateLocked();
                 remaining = "";
                 tapPointsSnapshot = Collections.emptyList();
             } else if (composingWord.length() > 0) {
                 int lastCpStart = composingWord.offsetByCodePoints(composingWord.length(), -1);
+                deletedLen = composingWord.length() - lastCpStart;
                 composingWord.delete(lastCpStart, composingWord.length());
                 if (!composingTapPoints.isEmpty()) {
                     composingTapPoints.remove(composingTapPoints.size() - 1);
@@ -1454,17 +1845,68 @@ public final class YandexT9InputController {
             }
         }
 
-        if (remaining.isEmpty()) {
-            editor.setComposingText("", 1);
+        if (wasSwipe) {
+            if (!replaceEditorSuffix(editor, prevComposing, "")) {
+                editor.finishComposingText();
+                editor.deleteSurroundingText(1, 0);
+            }
+            synchronized (stateLock) {
+                lastCommitMonotonicMs = monotonicClock.nowMs();
+            }
+            refreshNextWordPredictions(layout.locale, pkgName, editor);
+            return;
+        }
+
+        if (prevComposing.isEmpty()) {
+            if (deleteCharFallbackIfEmpty) {
+                editor.finishComposingText();
+                editor.deleteSurroundingText(1, 0);
+            }
+            refreshNextWordPredictions(layout.locale, pkgName, editor);
+            return;
+        }
+
+        boolean matchedSuffix = false;
+        editor.beginBatchEdit();
+        try {
             editor.finishComposingText();
+            String before = safeTextBeforeCursor(editor, prevComposing.length() + 4).toString();
+            boolean endsWithPrev = before.endsWith(prevComposing)
+                    || (before.length() >= prevComposing.length()
+                            && before.substring(before.length() - prevComposing.length())
+                                    .equalsIgnoreCase(prevComposing));
+            if (endsWithPrev && deletedLen > 0) {
+                matchedSuffix = editor.deleteSurroundingText(deletedLen, 0);
+            } else {
+                editor.deleteSurroundingText(1, 0);
+            }
+        } finally {
+            editor.endBatchEdit();
+        }
+
+        if (!matchedSuffix) {
+            synchronized (stateLock) {
+                resetComposingStateLocked();
+                clearNextWordBarStateLocked();
+            }
+            ui.hideBar();
+            return;
+        }
+
+        if (remaining.isEmpty()) {
+            synchronized (stateLock) {
+                resetComposingStateLocked();
+                lastCommitMonotonicMs = monotonicClock.nowMs();
+            }
             refreshNextWordPredictions(layout.locale, pkgName, editor);
         } else {
             int capMode;
             synchronized (stateLock) {
-                capMode = computeCapMode(remaining, userCapsLock);
+                boolean fieldCapChars = activeEditorField != null
+                        && activeEditorField.isCapCharacters();
+                capMode = computeCapMode(remaining, userCapsLock || fieldCapChars);
                 lastComposingEditMonotonicMs = monotonicClock.nowMs();
             }
-            editor.setComposingText(remaining, 1);
             ContextWindow ctx = extractContext(
                     safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), remaining);
             YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
@@ -1474,15 +1916,13 @@ public final class YandexT9InputController {
             synchronized (stateLock) {
                 lastResult = result;
                 lastPrevWord = ctx.lastPrevWord();
-                willAutocorrect = settings.isAutocorrectEnabled()
-                        && !suppressAutocorrectForCurrentWord
-                        && result.willAutocorrect
-                        && !result.suggestions.isEmpty();
+                lastBarLocale = layout.locale != null ? layout.locale : "";
+                willAutocorrect = resolveAutocorrectCandidateLocked() != null;
             }
             if (result.suggestions.isEmpty()) {
                 ui.hideBar();
             } else {
-                ui.showCandidates(result.suggestions, willAutocorrect, null, null);
+                ui.showCandidates(result.suggestions, remaining, willAutocorrect, null, null);
             }
         }
     }
@@ -1492,16 +1932,29 @@ public final class YandexT9InputController {
         synchronized (stateLock) {
             pending = composingWord.toString();
             resetComposingStateLocked();
+            clearNextWordBarStateLocked();
             lastAutocorrection = null;
+            autoInsertedTrailingSpace = false;
         }
         if (!pending.isEmpty() && editor != null) {
             editor.finishComposingText();
         }
+        ui.hideBar();
     }
 
     private void refreshNextWordPredictions(String locale, String pkgName, TextEditorPort editor) {
-        ContextWindow ctx = extractContext(
-                safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS), "");
+        CharSequence beforeSeq = safeTextBeforeCursor(editor, CONTEXT_LOOKBACK_CHARS);
+        String beforeStr = beforeSeq != null ? beforeSeq.toString() : "";
+        if (beforeStr.isEmpty()) {
+            synchronized (stateLock) {
+                clearNextWordBarStateLocked();
+                autoInsertedTrailingSpace = false;
+            }
+            ui.hideBar();
+            return;
+        }
+
+        ContextWindow ctx = extractContext(beforeStr, "");
         int nextCapMode;
         synchronized (stateLock) {
             boolean fieldCapChars = activeEditorField != null && activeEditorField.isCapCharacters();
@@ -1517,19 +1970,31 @@ public final class YandexT9InputController {
                 locale, "", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
                 ctx.prevWords, ctx.startOfSentence, ctx.fullContext, pkgName, false, nextCapMode);
 
+        String tail = beforeStr.length() > NEXT_WORD_TAIL_CHARS
+                ? beforeStr.substring(beforeStr.length() - NEXT_WORD_TAIL_CHARS)
+                : beforeStr;
         String neuroOrig;
         String neuroCorr;
+        boolean hasContent;
         synchronized (stateLock) {
             lastResult = nextResult;
             lastPrevWord = ctx.lastPrevWord();
             neuroOrig = pendingNeuroOriginal;
             neuroCorr = pendingNeuroCorrected;
+            hasContent = !nextResult.suggestions.isEmpty()
+                    || (neuroCorr != null && !neuroCorr.isEmpty());
+            if (hasContent) {
+                showingNextWordBar = !nextResult.suggestions.isEmpty();
+                lastNextWordContextTail = tail;
+                lastBarLocale = locale != null ? locale : "";
+            } else {
+                clearNextWordBarStateLocked();
+            }
         }
-        if (nextResult.suggestions.isEmpty()
-                && (neuroCorr == null || neuroCorr.isEmpty())) {
+        if (!hasContent) {
             ui.hideBar();
         } else {
-            ui.showCandidates(nextResult.suggestions, false, neuroOrig, neuroCorr);
+            ui.showCandidates(nextResult.suggestions, "", false, neuroOrig, neuroCorr);
         }
     }
 
@@ -1557,45 +2022,68 @@ public final class YandexT9InputController {
                     || original.equals(corrected)) {
                 return;
             }
+            CharSequence liveBefore = safeTextBeforeCursor(
+                    editor, Math.max(CONTEXT_LOOKBACK_CHARS, original.length() + 16));
+            String liveStr = liveBefore != null ? liveBefore.toString() : "";
+            if (!liveStr.endsWith(original) && !liveStr.endsWith(original + " ")) {
+                return;
+            }
+            String liveTail = liveStr.length() > NEXT_WORD_TAIL_CHARS
+                    ? liveStr.substring(liveStr.length() - NEXT_WORD_TAIL_CHARS)
+                    : liveStr;
             List<YandexT9ProtoModels.SuggestionItem> currentSuggestions;
-            boolean currentWillAutocorrect;
             synchronized (stateLock) {
-                if (sessionGeneration != expectedGen) {
+                if (sessionGeneration != expectedGen || composingWord.length() > 0) {
                     return;
                 }
                 pendingNeuroOriginal = original;
                 pendingNeuroCorrected = corrected;
+                if (lastNextWordContextTail.isEmpty()) {
+                    lastNextWordContextTail = liveTail;
+                }
                 currentSuggestions = lastResult != null
                         ? lastResult.suggestions
                         : Collections.<YandexT9ProtoModels.SuggestionItem>emptyList();
-                currentWillAutocorrect = composingWord.length() > 0
-                        && settings.isAutocorrectEnabled()
-                        && !suppressAutocorrectForCurrentWord
-                        && lastResult != null
-                        && lastResult.willAutocorrect;
             }
-            ui.showCandidates(currentSuggestions, currentWillAutocorrect, original, corrected);
+            ui.showCandidates(currentSuggestions, "", false, original, corrected);
         });
     }
 
     private void syncLayoutIfNeeded(GboardKeyLayoutInspector.LayoutSnapshot layout) {
+        boolean hideStaleLocaleBar = false;
+        boolean needEngineSync = false;
         synchronized (stateLock) {
+            String prevLocale = activeLocale;
             activeLocale = layout.locale;
-            if (layout.keysHash == lastSyncedLayoutHash
-                    && layout.layoutId.equals(lastSyncedLayoutId)) {
-                return;
+            boolean localeChanged = prevLocale != null && !prevLocale.equals(layout.locale);
+            boolean barLocaleMismatch = !lastBarLocale.isEmpty()
+                    && !lastBarLocale.equals(layout.locale);
+            if (composingWord.length() == 0 && (localeChanged || barLocaleMismatch)
+                    && (showingNextWordBar || pendingNeuroCorrected != null)) {
+                clearNextWordBarStateLocked();
+                autoInsertedTrailingSpace = false;
+                hideStaleLocaleBar = true;
             }
-            lastSyncedLayoutHash = layout.keysHash;
-            lastSyncedLayoutId = layout.layoutId;
+            if (layout.keysHash != lastSyncedLayoutHash
+                    || !layout.layoutId.equals(lastSyncedLayoutId)) {
+                lastSyncedLayoutHash = layout.keysHash;
+                lastSyncedLayoutId = layout.layoutId;
+                needEngineSync = true;
+            }
         }
-        engine.updateKeyboardLayout(
-                layout.locale,
-                layout.layoutId,
-                layout.width,
-                layout.height,
-                layout.mostCommonKeyWidth,
-                layout.mostCommonKeyHeight,
-                layout.protoKeyRects);
+        if (hideStaleLocaleBar) {
+            ui.hideBar();
+        }
+        if (needEngineSync) {
+            engine.updateKeyboardLayout(
+                    layout.locale,
+                    layout.layoutId,
+                    layout.width,
+                    layout.height,
+                    layout.mostCommonKeyWidth,
+                    layout.mostCommonKeyHeight,
+                    layout.protoKeyRects);
+        }
     }
 
     private YandexT9ProtoModels.SuggestionsResult safeQuerySuggestions(
@@ -1657,7 +2145,94 @@ public final class YandexT9InputController {
         userSingleShift = false;
         userCapsLock = false;
         shiftConsumedWhileLayoutShifted = false;
+        lastShiftTapEnabledShift = false;
         lastShiftTapTimeMs = 0L;
+    }
+
+    private void clearNextWordBarStateLocked() {
+        showingNextWordBar = false;
+        lastNextWordContextTail = "";
+        lastBarLocale = "";
+        pendingNeuroOriginal = null;
+        pendingNeuroCorrected = null;
+        if (composingWord.length() == 0) {
+            lastResult = YandexT9ProtoModels.SuggestionsResult.empty();
+        }
+    }
+
+    private void recordAcceptedWordRouted(String layoutLocale, String typedWord,
+            String acceptedWord, String prevWord, boolean isSwipe) {
+        if (engine == null || acceptedWord == null || acceptedWord.trim().isEmpty()) {
+            return;
+        }
+        String targetLocale = resolvePersonalDictLocale(layoutLocale, acceptedWord);
+        String routedPrev = targetLocale.equals(layoutLocale) ? prevWord : "";
+        engine.recordAcceptedWord(targetLocale, typedWord, acceptedWord, routedPrev, isSwipe);
+    }
+
+    static String resolvePersonalDictLocale(String activeLocale, String word) {
+        String fallback = (activeLocale != null && !activeLocale.isEmpty()) ? activeLocale : "en";
+        if (word == null || word.isEmpty()) {
+            return fallback;
+        }
+        int cyrillic = 0;
+        int latin = 0;
+        for (int i = 0; i < word.length(); ) {
+            int cp = word.codePointAt(i);
+            if (cp >= 0x0400 && cp <= 0x052F) {
+                cyrillic++;
+            } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
+                    || (cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x1E00 && cp <= 0x1EFF)) {
+                latin++;
+            }
+            i += Character.charCount(cp);
+        }
+        if (cyrillic > 0 && latin == 0) {
+            return isCyrillicLocaleCode(fallback) ? fallback : "ru";
+        }
+        if (latin > 0 && cyrillic == 0) {
+            return isCyrillicLocaleCode(fallback) ? "en" : fallback;
+        }
+        return fallback;
+    }
+
+    private static boolean isCyrillicLocaleCode(String locale) {
+        if (locale == null) {
+            return false;
+        }
+        String base = locale.trim().replace('_', '-').toLowerCase(java.util.Locale.ROOT);
+        int sep = base.indexOf('-');
+        if (sep > 0) {
+            base = base.substring(0, sep);
+        }
+        return "ru".equals(base) || "uk".equals(base) || "be".equals(base)
+                || "kk".equals(base) || "bg".equals(base) || "sr".equals(base)
+                || "mk".equals(base) || "ky".equals(base) || "tt".equals(base);
+    }
+
+    private static List<YandexT9ProtoModels.SuggestionItem> applyCapModeToSuggestions(
+            List<YandexT9ProtoModels.SuggestionItem> raw, int capMode) {
+        if (raw == null || raw.isEmpty() || capMode == CAP_MODE_LOWER) {
+            return raw;
+        }
+        List<YandexT9ProtoModels.SuggestionItem> cased = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = raw.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            String text = item.text;
+            if (capMode == CAP_MODE_ALL_CAPS) {
+                text = text.toUpperCase(java.util.Locale.ROOT);
+            } else if (capMode == CAP_MODE_FIRST_UPPER) {
+                text = capitalizeFirstCodePoint(text);
+            }
+            cased.add(text.equals(item.text)
+                    ? item
+                    : new YandexT9ProtoModels.SuggestionItem(
+                            text, item.typeFlags, item.tag, item.additionalForms));
+        }
+        return cased;
     }
 
     private void resetComposingStateLocked() {

@@ -5,11 +5,14 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -173,7 +176,7 @@ public final class YandexT9SetupActivity extends Activity {
         backBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
         backBtn.setTextColor(palette.primaryText);
         backBtn.setGravity(Gravity.CENTER);
-        backBtn.setBackground(rounded(palette.cardBg, dp(20), palette.cardBorder, dp(1)));
+        backBtn.setBackground(rippledRounded(palette.cardBg, dp(20), palette.cardBorder, dp(1)));
         backBtn.setClickable(true);
         backBtn.setFocusable(true);
         backBtn.setContentDescription("Назад");
@@ -975,7 +978,7 @@ public final class YandexT9SetupActivity extends Activity {
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setTextColor(textColor);
         btn.setPadding(dp(14), dp(10), dp(14), dp(10));
-        btn.setBackground(rounded(bgColor, dp(12), Color.TRANSPARENT, 0));
+        btn.setBackground(rippledRounded(bgColor, dp(12), Color.TRANSPARENT, 0));
         return btn;
     }
 
@@ -1073,6 +1076,13 @@ public final class YandexT9SetupActivity extends Activity {
         return insets.getSystemWindowInsetBottom();
     }
 
+    private Drawable rippledRounded(int fillColor, int radiusPx,
+            int strokeColor, int strokeWidthPx) {
+        GradientDrawable content = rounded(fillColor, radiusPx, strokeColor, strokeWidthPx);
+        GradientDrawable mask = rounded(Color.WHITE, radiusPx, Color.TRANSPARENT, 0);
+        return new RippleDrawable(ColorStateList.valueOf(palette.rippleColor), content, mask);
+    }
+
     private GradientDrawable rounded(int fillColor, int radiusPx,
             int strokeColor, int strokeWidthPx) {
         GradientDrawable drawable = new GradientDrawable();
@@ -1103,11 +1113,12 @@ public final class YandexT9SetupActivity extends Activity {
         final int successText;
         final int dangerBg;
         final int dangerText;
+        final int rippleColor;
 
         private Palette(int windowBg, int cardBg, int cardBorder, int inputBg,
                 int primaryText, int secondaryText, int accentBg, int accentOnBg,
                 int accentText, int secondaryBtnBg, int successText,
-                int dangerBg, int dangerText) {
+                int dangerBg, int dangerText, int rippleColor) {
             this.windowBg = windowBg;
             this.cardBg = cardBg;
             this.cardBorder = cardBorder;
@@ -1121,11 +1132,18 @@ public final class YandexT9SetupActivity extends Activity {
             this.successText = successText;
             this.dangerBg = dangerBg;
             this.dangerText = dangerText;
+            this.rippleColor = rippleColor;
         }
 
         static Palette from(Context context) {
             boolean dark = context != null && (context.getResources().getConfiguration().uiMode
                     & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Palette monet = fromMaterialYouApi31(context, dark);
+                if (monet != null) {
+                    return monet;
+                }
+            }
             if (dark) {
                 return new Palette(
                         0xFF121316,
@@ -1140,7 +1158,8 @@ public final class YandexT9SetupActivity extends Activity {
                         0xFF2A3648,
                         0xFF81C995,
                         0xFF3E2225,
-                        0xFFF28B82);
+                        0xFFF28B82,
+                        0x26FFFFFF);
             }
             return new Palette(
                     0xFFF5F6F8,
@@ -1155,7 +1174,50 @@ public final class YandexT9SetupActivity extends Activity {
                     0xFFE8F0FE,
                     0xFF137333,
                     0xFFFCE8E6,
-                    0xFFC5221F);
+                    0xFFC5221F,
+                    0x1A000000);
+        }
+
+        private static Palette fromMaterialYouApi31(Context context, boolean dark) {
+            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    if (dark) {
+                        return new Palette(
+                                context.getColor(android.R.color.system_neutral1_900),
+                                context.getColor(android.R.color.system_neutral1_800),
+                                context.getColor(android.R.color.system_neutral2_700),
+                                context.getColor(android.R.color.system_neutral2_800),
+                                context.getColor(android.R.color.system_neutral1_50),
+                                context.getColor(android.R.color.system_neutral2_300),
+                                context.getColor(android.R.color.system_accent1_200),
+                                context.getColor(android.R.color.system_accent1_900),
+                                context.getColor(android.R.color.system_accent1_200),
+                                context.getColor(android.R.color.system_accent1_800),
+                                0xFF81C995,
+                                0xFF3E2225,
+                                0xFFF28B82,
+                                0x26FFFFFF);
+                    }
+                    return new Palette(
+                            context.getColor(android.R.color.system_neutral1_50),
+                            context.getColor(android.R.color.system_neutral1_0),
+                            context.getColor(android.R.color.system_neutral2_200),
+                            context.getColor(android.R.color.system_neutral1_100),
+                            context.getColor(android.R.color.system_neutral1_900),
+                            context.getColor(android.R.color.system_neutral2_700),
+                            context.getColor(android.R.color.system_accent1_600),
+                            0xFFFFFFFF,
+                            context.getColor(android.R.color.system_accent1_700),
+                            context.getColor(android.R.color.system_accent1_100),
+                            0xFF137333,
+                            0xFFFCE8E6,
+                            0xFFC5221F,
+                            0x1A000000);
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            return null;
         }
     }
 }

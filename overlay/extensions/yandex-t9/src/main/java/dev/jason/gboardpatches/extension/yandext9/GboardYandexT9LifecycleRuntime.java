@@ -18,6 +18,7 @@ import android.widget.FrameLayout;
 import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
@@ -37,8 +38,15 @@ import dev.jason.gboardpatches.extension.yandext9.ui.YandexT9CandidateBarView;
 public final class GboardYandexT9LifecycleRuntime {
     private static final String TAG = "YandexT9Lifecycle";
     private static final int MIN_KEYBOARD_BODY_HEIGHT_DP = 88;
+    private static final long POST_START_THEME_RESYNC_DELAY_MS = 120L;
     private static final Object LOCK = new Object();
+
+    private static final AtomicLong uiRenderGeneration = new AtomicLong(0L);
+    private static final AtomicLong sessionLifecycleGeneration = new AtomicLong(0L);
+    private static final ThreadLocal<MotionEvent> LIVE_MOTION_EVENT = new ThreadLocal<>();
+
     private static volatile Handler mainHandler;
+    private static Runnable pendingThemeResyncRunnable;
 
     private static WeakReference<InputMethodService> activeService = new WeakReference<>(null);
     private static WeakReference<View> activeInputView = new WeakReference<>(null);
@@ -78,11 +86,20 @@ public final class GboardYandexT9LifecycleRuntime {
                     eligible,
                     inputViewAttached);
 
+            uiRenderGeneration.incrementAndGet();
+            long lifecycleGen = sessionLifecycleGeneration.incrementAndGet();
+            YandexT9CandidateBarView.invalidateThemeCache();
+
             YandexT9InputController activeController;
+            View previousInputView = null;
             synchronized (LOCK) {
                 activeService = new WeakReference<>(ims);
                 activeEditorInfo = new WeakReference<>(editorInfo);
                 if (inputView != null) {
+                    View oldInput = activeInputView.get();
+                    if (oldInput != null && oldInput != inputView) {
+                        previousInputView = oldInput;
+                    }
                     activeInputView = new WeakReference<>(inputView);
                 }
                 if (!restarting) {
@@ -90,9 +107,14 @@ public final class GboardYandexT9LifecycleRuntime {
                 }
                 activeController = getOrCreateControllerLocked(ims);
             }
+            if (previousInputView instanceof FrameLayout) {
+                final FrameLayout staleHost = (FrameLayout) previousInputView;
+                postToMain(() -> YandexT9CandidateBarView.removeFrom(staleHost));
+            }
             if (activeController != null) {
                 activeController.onInputViewStarted(fieldInfo, restarting);
             }
+            schedulePostStartThemeResync(lifecycleGen);
         } catch (Throwable t) {
             logAndRecordError("onInputViewStarted", t);
         }
@@ -129,6 +151,10 @@ public final class GboardYandexT9LifecycleRuntime {
     public static void onFinishInputView() {
         try {
             YandexT9Diagnostics.recordFinishInputView();
+            uiRenderGeneration.incrementAndGet();
+            sessionLifecycleGeneration.incrementAndGet();
+            cancelPendingThemeResync();
+
             YandexT9InputController activeController;
             View prevInput;
             View prevSoft;
@@ -141,7 +167,8 @@ public final class GboardYandexT9LifecycleRuntime {
             if (activeController != null) {
                 activeController.onSessionEnded();
             }
-            cleanupOverlaysOnMain(prevInput, prevSoft);
+            long cleanupGen = uiRenderGeneration.incrementAndGet();
+            cleanupOverlaysOnMain(prevInput, prevSoft, cleanupGen);
         } catch (Throwable t) {
             logAndRecordError("onFinishInputView", t);
         }
@@ -150,6 +177,10 @@ public final class GboardYandexT9LifecycleRuntime {
     public static void onInputWindowHidden() {
         try {
             YandexT9Diagnostics.recordWindowHidden();
+            uiRenderGeneration.incrementAndGet();
+            sessionLifecycleGeneration.incrementAndGet();
+            cancelPendingThemeResync();
+
             YandexT9InputController activeController;
             View prevInput;
             View prevSoft;
@@ -164,7 +195,8 @@ public final class GboardYandexT9LifecycleRuntime {
             if (activeController != null) {
                 activeController.onSessionEnded();
             }
-            cleanupOverlaysOnMain(prevInput, prevSoft);
+            long cleanupGen = uiRenderGeneration.incrementAndGet();
+            cleanupOverlaysOnMain(prevInput, prevSoft, cleanupGen);
         } catch (Throwable t) {
             logAndRecordError("onInputWindowHidden", t);
         }
@@ -186,7 +218,11 @@ public final class GboardYandexT9LifecycleRuntime {
             boolean isHeader = isHeaderSoftKeyboardView(softKeyboardView);
             YandexT9Diagnostics.recordTouchSeen(isHeader);
             if (isHeader) {
-                // Never overwrite activeSoftKeyboardView with header/toolbar SoftKeyboardView.
+                if (currentController != null
+                        && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    currentController.onHeaderToolButtonTapped();
+                }
+                // Always return false so Gboard's native [⊞] / [🎙] header buttons handle the tap.
                 return false;
             }
 
@@ -213,7 +249,18 @@ public final class GboardYandexT9LifecycleRuntime {
             if (ic == null) {
                 return false;
             }
-            return activeController.dispatchAndroidMotionEvent(softKeyboardView, event, ic, ims);
+
+            MotionEvent previousLiveEvent = LIVE_MOTION_EVENT.get();
+            LIVE_MOTION_EVENT.set(event);
+            try {
+                return activeController.dispatchAndroidMotionEvent(softKeyboardView, event, ic, ims);
+            } finally {
+                if (previousLiveEvent != null) {
+                    LIVE_MOTION_EVENT.set(previousLiveEvent);
+                } else {
+                    LIVE_MOTION_EVENT.remove();
+                }
+            }
         } catch (Throwable t) {
             logAndRecordError("interceptSoftKeyboardTouch", t);
             YandexT9Diagnostics.recordBypass(
@@ -363,6 +410,15 @@ public final class GboardYandexT9LifecycleRuntime {
         return YandexT9InputController.wrapInputConnection(ims.getCurrentInputConnection());
     }
 
+    private static Handler getOrCreateMainHandler() {
+        Handler handler = mainHandler;
+        if (handler == null) {
+            handler = new Handler(Looper.getMainLooper());
+            mainHandler = handler;
+        }
+        return handler;
+    }
+
     private static void postToMain(Runnable action) {
         if (action == null) {
             return;
@@ -371,12 +427,7 @@ public final class GboardYandexT9LifecycleRuntime {
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 action.run();
             } else {
-                Handler handler = mainHandler;
-                if (handler == null) {
-                    handler = new Handler(Looper.getMainLooper());
-                    mainHandler = handler;
-                }
-                handler.post(() -> {
+                getOrCreateMainHandler().post(() -> {
                     try {
                         action.run();
                     } catch (Throwable t) {
@@ -389,31 +440,107 @@ public final class GboardYandexT9LifecycleRuntime {
         }
     }
 
-    private static void hideBarOnMain() {
+    private static void schedulePostStartThemeResync(long expectedLifecycleGen) {
+        try {
+            Handler handler = getOrCreateMainHandler();
+            Runnable resyncTask = () -> {
+                try {
+                    if (sessionLifecycleGeneration.get() != expectedLifecycleGen) {
+                        return;
+                    }
+                    View inputView = resolveInputView();
+                    View softKeyboardView;
+                    synchronized (LOCK) {
+                        softKeyboardView = activeSoftKeyboardView.get();
+                    }
+                    if (inputView instanceof FrameLayout) {
+                        YandexT9CandidateBarView.refreshThemeAndLayout(
+                                (FrameLayout) inputView, softKeyboardView);
+                    }
+                } catch (Throwable t) {
+                    logAndRecordError("postStartThemeResync", t);
+                }
+            };
+            synchronized (LOCK) {
+                if (pendingThemeResyncRunnable != null) {
+                    handler.removeCallbacks(pendingThemeResyncRunnable);
+                }
+                pendingThemeResyncRunnable = resyncTask;
+            }
+            handler.postDelayed(resyncTask, POST_START_THEME_RESYNC_DELAY_MS);
+        } catch (Throwable t) {
+            logAndRecordError("schedulePostStartThemeResync", t);
+        }
+    }
+
+    private static void cancelPendingThemeResync() {
+        try {
+            Handler handler = mainHandler;
+            Runnable prev;
+            synchronized (LOCK) {
+                prev = pendingThemeResyncRunnable;
+                pendingThemeResyncRunnable = null;
+            }
+            if (handler != null && prev != null) {
+                handler.removeCallbacks(prev);
+            }
+        } catch (Throwable ignored) {
+            // Best-effort cancellation.
+        }
+    }
+
+    private static void hideBarOnMain(long expectedRenderGen) {
         View currentInput;
         synchronized (LOCK) {
             currentInput = activeInputView.get();
         }
-        postToMain(() -> hideBarNow(currentInput));
+        postToMain(() -> {
+            if (uiRenderGeneration.get() != expectedRenderGen) {
+                return;
+            }
+            hideBarInPlaceNow(currentInput);
+        });
     }
 
-    private static void cleanupOverlaysOnMain(View capturedInputView, View capturedSoftKeyboardView) {
+    private static void cleanupOverlaysOnMain(
+            View capturedInputView, View capturedSoftKeyboardView, long expectedRenderGen) {
         postToMain(() -> {
-            hideBarNow(capturedInputView);
+            if (uiRenderGeneration.get() != expectedRenderGen) {
+                return;
+            }
+            detachBarNow(capturedInputView);
             if (capturedSoftKeyboardView != null) {
-                YandexT9CandidateBarView.clearSwipeTrail(capturedSoftKeyboardView);
+                YandexT9CandidateBarView.removeSwipeTrailImmediately(capturedSoftKeyboardView);
             }
             View currentSoft;
             synchronized (LOCK) {
                 currentSoft = activeSoftKeyboardView.get();
             }
             if (currentSoft != null && currentSoft != capturedSoftKeyboardView) {
-                YandexT9CandidateBarView.clearSwipeTrail(currentSoft);
+                YandexT9CandidateBarView.removeSwipeTrailImmediately(currentSoft);
             }
         });
     }
 
-    private static void hideBarNow(View fallbackInputView) {
+    private static void hideBarInPlaceNow(View fallbackInputView) {
+        YandexT9CandidateBarView.Handle handle;
+        View currentInput;
+        synchronized (LOCK) {
+            handle = activeBarHandle.get();
+            currentInput = activeInputView.get();
+        }
+        if (handle != null) {
+            handle.hide();
+        }
+        if (fallbackInputView instanceof FrameLayout) {
+            YandexT9CandidateBarView.hideFrom((FrameLayout) fallbackInputView);
+        }
+        if (currentInput instanceof FrameLayout && currentInput != fallbackInputView) {
+            YandexT9CandidateBarView.hideFrom((FrameLayout) currentInput);
+        }
+    }
+
+    private static void detachBarNow(View fallbackInputView) {
         YandexT9CandidateBarView.Handle handle;
         View currentInput;
         synchronized (LOCK) {
@@ -461,13 +588,13 @@ public final class GboardYandexT9LifecycleRuntime {
                     }
 
                     @Override
-                    public void onSettingsClicked() {
+                    public void onNeurocorrectDismissed() {
                         YandexT9InputController ctrl;
                         synchronized (LOCK) {
                             ctrl = controller;
                         }
                         if (ctrl != null) {
-                            ctrl.onSettingsClicked();
+                            ctrl.onNeurocorrectDismissed();
                         }
                     }
 
@@ -499,9 +626,17 @@ public final class GboardYandexT9LifecycleRuntime {
         }
 
         @Override
-        public void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
-                boolean willAutocorrect, String neuroOriginal, String neuroCorrected) {
+        public void showCandidates(
+                List<YandexT9ProtoModels.SuggestionItem> suggestions,
+                String verbatimTyped,
+                boolean willAutocorrect,
+                String neuroOriginal,
+                String neuroCorrected) {
+            final long renderGen = uiRenderGeneration.incrementAndGet();
             postToMain(() -> {
+                if (uiRenderGeneration.get() != renderGen) {
+                    return;
+                }
                 View inputView = resolveInputView();
                 View softKeyboardView;
                 synchronized (LOCK) {
@@ -513,17 +648,23 @@ public final class GboardYandexT9LifecycleRuntime {
                     return;
                 }
                 YandexT9CandidateBarView.Handle handle = YandexT9CandidateBarView.showCandidates(
-                        placement, suggestions, willAutocorrect,
+                        placement, suggestions, verbatimTyped, willAutocorrect,
                         neuroOriginal, neuroCorrected, barListener);
-                synchronized (LOCK) {
-                    activeBarHandle = new WeakReference<>(handle);
+                if (handle != null) {
+                    synchronized (LOCK) {
+                        activeBarHandle = new WeakReference<>(handle);
+                    }
                 }
             });
         }
 
         @Override
         public void showSetupBanner() {
+            final long renderGen = uiRenderGeneration.incrementAndGet();
             postToMain(() -> {
+                if (uiRenderGeneration.get() != renderGen) {
+                    return;
+                }
                 View inputView = resolveInputView();
                 View softKeyboardView;
                 synchronized (LOCK) {
@@ -536,15 +677,18 @@ public final class GboardYandexT9LifecycleRuntime {
                 }
                 YandexT9CandidateBarView.Handle handle =
                         YandexT9CandidateBarView.showSetupBanner(placement, barListener);
-                synchronized (LOCK) {
-                    activeBarHandle = new WeakReference<>(handle);
+                if (handle != null) {
+                    synchronized (LOCK) {
+                        activeBarHandle = new WeakReference<>(handle);
+                    }
                 }
             });
         }
 
         @Override
         public void hideBar() {
-            hideBarOnMain();
+            final long renderGen = uiRenderGeneration.incrementAndGet();
+            hideBarOnMain(renderGen);
         }
 
         @Override
@@ -597,15 +741,24 @@ public final class GboardYandexT9LifecycleRuntime {
             if (softKeyboardView == null || ctrl == null) {
                 return;
             }
-            long cancelDownTime = gestureDownTimeMs > 0L
-                    ? gestureDownTimeMs : ctrl.getLastDownTimeMs();
-            MotionEvent cancelEvent = MotionEvent.obtain(
-                    cancelDownTime,
-                    ctrl.getLastEventTimeMs(),
-                    MotionEvent.ACTION_CANCEL,
-                    ctrl.getLastTouchX(),
-                    ctrl.getLastTouchY(),
-                    0);
+            MotionEvent liveEvent = LIVE_MOTION_EVENT.get();
+            MotionEvent cancelEvent;
+            if (liveEvent != null) {
+                cancelEvent = MotionEvent.obtain(liveEvent);
+                if (cancelEvent != null) {
+                    cancelEvent.setAction(MotionEvent.ACTION_CANCEL);
+                }
+            } else {
+                long cancelDownTime = gestureDownTimeMs > 0L
+                        ? gestureDownTimeMs : ctrl.getLastDownTimeMs();
+                cancelEvent = MotionEvent.obtain(
+                        cancelDownTime,
+                        ctrl.getLastEventTimeMs(),
+                        MotionEvent.ACTION_CANCEL,
+                        ctrl.getLastTouchX(),
+                        ctrl.getLastTouchY(),
+                        0);
+            }
             if (cancelEvent == null) {
                 return;
             }
