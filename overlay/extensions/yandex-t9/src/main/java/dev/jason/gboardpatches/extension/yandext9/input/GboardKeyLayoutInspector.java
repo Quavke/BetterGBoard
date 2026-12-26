@@ -1533,8 +1533,12 @@ public final class GboardKeyLayoutInspector {
             return false;
         }
         for (String token : tokens) {
-            if (haystack.contains(token)) {
-                return true;
+            int pos = haystack.indexOf(token);
+            while (pos >= 0) {
+                if (pos == 0 || !Character.isLetter(haystack.charAt(pos - 1))) {
+                    return true;
+                }
+                pos = haystack.indexOf(token, pos + 1);
             }
         }
         return false;
