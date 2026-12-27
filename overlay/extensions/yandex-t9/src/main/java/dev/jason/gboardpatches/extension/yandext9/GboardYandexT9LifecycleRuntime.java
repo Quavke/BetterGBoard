@@ -792,6 +792,11 @@ public final class GboardYandexT9LifecycleRuntime {
         }
 
         @Override
+        public void onComposingWordUpdatedOnUiThread(String composingWord) {
+            GboardNativeCandidateBridge.onComposingWordUpdated(composingWord);
+        }
+
+        @Override
         public void runOnUiThread(Runnable action) {
             postToMain(action);
         }

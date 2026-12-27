@@ -67,6 +67,7 @@ public final class GboardNativeCandidateBridge {
     private static List<YandexT9ProtoModels.SuggestionItem> desiredSuggestions =
             Collections.emptyList();
     private static String desiredVerbatim = "";
+    private static String liveComposingVerbatim = "";
     private static boolean desiredWillAutocorrect;
 
     private static WeakReference<View> observedHeaderRef = new WeakReference<>(null);
@@ -313,6 +314,79 @@ public final class GboardNativeCandidateBridge {
         return lastInjectedText == null || !observedText.equals(lastInjectedText);
     }
 
+    static boolean shouldCaptureStockCenterText(
+            String observedText,
+            String lastInjectedText,
+            boolean hasInjected,
+            boolean currentlyMutatingViews,
+            String currentComposingVerbatim) {
+        return shouldCaptureStockCenterText(
+                observedText,
+                lastInjectedText,
+                false,
+                hasInjected,
+                currentlyMutatingViews,
+                currentComposingVerbatim);
+    }
+
+    static boolean shouldCaptureStockCenterText(
+            String observedText,
+            String lastInjectedText,
+            boolean textReferenceChanged,
+            boolean hasInjected,
+            boolean currentlyMutatingViews,
+            String currentComposingVerbatim) {
+        if (currentComposingVerbatim == null || currentComposingVerbatim.isEmpty()) {
+            // Next-word prediction mode: stock center holds a next-word suggestion, NOT a
+            // composing autocorrection; capturing it would pollute the next typed word.
+            return false;
+        }
+        if (currentlyMutatingViews || observedText == null) {
+            return false;
+        }
+        if (!hasInjected || textReferenceChanged) {
+            return true;
+        }
+        return lastInjectedText == null || !observedText.equals(lastInjectedText);
+    }
+
+    static boolean shouldResetCapturedStockCenter(String previousVerbatim, String nextVerbatim) {
+        String prev = previousVerbatim == null ? "" : previousVerbatim;
+        String next = nextVerbatim == null ? "" : nextVerbatim;
+        return next.isEmpty() || !next.equals(prev);
+    }
+
+    static boolean shouldSyncLiveComposingFromBind(String liveVerbatim, String bindVerbatim) {
+        if (bindVerbatim == null || bindVerbatim.isEmpty()) {
+            return false;
+        }
+        if (liveVerbatim == null || liveVerbatim.isEmpty()) {
+            return true;
+        }
+        return bindVerbatim.length() > liveVerbatim.length()
+                && bindVerbatim.regionMatches(
+                        true,
+                        bindVerbatim.length() - liveVerbatim.length(),
+                        liveVerbatim,
+                        0,
+                        liveVerbatim.length());
+    }
+
+    /**
+     * Synchronously notifies the bridge on the Main UI thread when the active composing word
+     * changes (BEFORE returning {@code false} to Gboard on letter/Backspace {@code ACTION_UP}).
+     * Clearing {@code capturedStockCenterText} and updating {@code liveComposingVerbatim} here
+     * prevents a 120Hz VSYNC race where {@code onPreDraw} captures Gboard's fresh candidate and
+     * overwrites the {@link TextView} before async {@link #bindCandidates} runs.
+     */
+    public static void onComposingWordUpdated(String composingWord) {
+        String next = composingWord == null ? "" : composingWord;
+        if (shouldResetCapturedStockCenter(liveComposingVerbatim, next)) {
+            capturedStockCenterText = null;
+        }
+        liveComposingVerbatim = next;
+    }
+
     static boolean isWithinTouchSlop(float dx, float dy, float touchSlopPx) {
         float slop = Math.max(1f, touchSlopPx);
         return Math.hypot(dx, dy) <= slop;
@@ -424,8 +498,19 @@ public final class GboardNativeCandidateBridge {
             // native Gboard candidate cards.
             restoreMiddleToolbarViews();
 
+            String nextVerbatim = verbatimTyped == null ? "" : verbatimTyped;
+            if (nextVerbatim.isEmpty()) {
+                // Entering next-word bar mode: discard any prior word's stock center candidate.
+                capturedStockCenterText = null;
+                liveComposingVerbatim = "";
+            } else if (shouldSyncLiveComposingFromBind(liveComposingVerbatim, nextVerbatim)) {
+                // Sync when callers skipped synchronous UI-thread updates (e.g. swipe commit) or
+                // when async prefix reconciliation expanded liveComposingVerbatim (e.g. "ление"
+                // -> "посление"), without wiping freshly captured stock text from VSYNC.
+                liveComposingVerbatim = nextVerbatim;
+            }
             desiredSuggestions = new ArrayList<>(suggestions);
-            desiredVerbatim = verbatimTyped == null ? "" : verbatimTyped;
+            desiredVerbatim = nextVerbatim;
             desiredWillAutocorrect = willAutocorrect;
             active = true;
             lastEmptyDiscoveryUptimeMs = 0L;
@@ -459,6 +544,7 @@ public final class GboardNativeCandidateBridge {
             active = false;
             desiredSuggestions = Collections.emptyList();
             desiredVerbatim = "";
+            liveComposingVerbatim = "";
             desiredWillAutocorrect = false;
             capturedStockCenterText = null;
             lastEmptyDiscoveryUptimeMs = 0L;
@@ -821,6 +907,9 @@ public final class GboardNativeCandidateBridge {
             return;
         }
         // Step 1: Observe stock Delight5 center candidate text BEFORE any mutation.
+        String effectiveComposingVerbatim = !liveComposingVerbatim.isEmpty()
+                ? liveComposingVerbatim
+                : desiredVerbatim;
         for (int i = 0; i < activeSlots.size(); i++) {
             NativeSlot slot = activeSlots.get(i);
             if (!slot.isCenterSlot) {
@@ -830,9 +919,18 @@ public final class GboardNativeCandidateBridge {
             if (tv == null) {
                 continue;
             }
-            String currentText = safeReadText(tv);
+            CharSequence rawCs = tv.getText();
+            String currentText = rawCs == null ? "" : rawCs.toString();
+            CharSequence lastInjectedRef = slot.lastInjectedCharSeqRef.get();
+            boolean refChanged = slot.hasInjected && rawCs != null && lastInjectedRef != null
+                    && rawCs != lastInjectedRef;
             if (shouldCaptureStockCenterText(
-                    currentText, slot.lastInjectedText, slot.hasInjected, mutatingViews)) {
+                    currentText,
+                    slot.lastInjectedText,
+                    refChanged,
+                    slot.hasInjected,
+                    mutatingViews,
+                    effectiveComposingVerbatim)) {
                 capturedStockCenterText = currentText;
             }
         }
@@ -849,10 +947,13 @@ public final class GboardNativeCandidateBridge {
                 String currentText = safeReadText(tv);
                 String desired = slot.desiredText != null ? slot.desiredText : "";
                 if ((allowEmptyUpdate || slot.hasInjected) && !desired.equals(currentText)) {
-                    tv.setText(desired);
+                    // Use a distinct String instance so Gboard's later setText(sameChars) creates
+                    // a distinguishable CharSequence reference on TextView.getText().
+                    tv.setText(new String(desired));
                 }
                 applySlotTypeface(tv, slot.wantBold);
                 slot.lastInjectedText = desired;
+                slot.lastInjectedCharSeqRef = new WeakReference<>(tv.getText());
                 slot.hasInjected = true;
             }
         } finally {
@@ -1085,6 +1186,7 @@ public final class GboardNativeCandidateBridge {
             if (prev != null) {
                 fresh.hasInjected = prev.hasInjected;
                 fresh.lastInjectedText = prev.lastInjectedText;
+                fresh.lastInjectedCharSeqRef = prev.lastInjectedCharSeqRef;
             }
             activeSlots.add(fresh);
         }
@@ -2027,6 +2129,7 @@ public final class GboardNativeCandidateBridge {
         boolean isCenterSlot;
         boolean hasInjected;
         String lastInjectedText;
+        WeakReference<CharSequence> lastInjectedCharSeqRef = new WeakReference<>(null);
 
         NativeSlot(View cardView, TextView textView, int screenLeft, int screenCenter) {
             this.cardViewRef = new WeakReference<>(cardView);

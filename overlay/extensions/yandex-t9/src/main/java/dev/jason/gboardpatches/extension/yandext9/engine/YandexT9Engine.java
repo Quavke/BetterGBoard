@@ -6,6 +6,7 @@ import android.util.Log;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -34,6 +35,7 @@ public final class YandexT9Engine {
 
     private static final String TAG = "YandexT9Engine";
     private static final int MAX_POINTER_POINTS = 600;
+    private static final int MAX_PROBE_CACHE_ENTRIES = 256;
     private static final int DEFAULT_AUTOCORRECT_TYPE = 0;
     private static final int SELFTEST_WIDTH = 1080;
     private static final int SELFTEST_HEIGHT = 720;
@@ -217,6 +219,21 @@ public final class YandexT9Engine {
         }
     }
 
+    private static final class BoundedProbeCache extends LinkedHashMap<String, Boolean> {
+        private static final long serialVersionUID = 1L;
+        private final int maxEntries;
+
+        BoundedProbeCache(int maxEntries) {
+            super(64, 0.75f, true);
+            this.maxEntries = maxEntries;
+        }
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+            return size() > maxEntries;
+        }
+    }
+
     private static volatile YandexT9Engine instance;
 
     private final Context appContext;
@@ -234,6 +251,8 @@ public final class YandexT9Engine {
     private final Map<String, CachedProximity> proximityCache = new LinkedHashMap<>();
     private final Map<String, CachedLayoutGeometry> layoutGeometries = new LinkedHashMap<>();
     private final Map<String, CachedProximity> companionProximityCache = new LinkedHashMap<>();
+    private final Map<String, Boolean> duplicateCharProbeCache =
+            new BoundedProbeCache(MAX_PROBE_CACHE_ENTRIES);
 
     private YandexT9Engine(
             Context appContext,
@@ -619,7 +638,7 @@ public final class YandexT9Engine {
         );
 
         YandexT9ProtoModels.SuggestionsResult finalResult = primaryResult;
-        if (!isSwipe && safeInput.length() >= 2 && isMultiAutoccEnabled()) {
+        if (!isSwipe && safeInput.length() >= 3 && isMultiAutoccEnabled()) {
             YandexT9ProtoModels.SuggestionsResult crossLayoutResult = tryCrossLayoutFallbackLocked(
                     lang,
                     safeInput,
@@ -636,6 +655,21 @@ public final class YandexT9Engine {
             if (crossLayoutResult != null) {
                 finalResult = crossLayoutResult;
             }
+        }
+
+        // Never flag an exact character-for-character match as willAutocorrect=true.
+        if (!isSwipe
+                && !safeInput.isEmpty()
+                && finalResult.willAutocorrect
+                && !finalResult.suggestions.isEmpty()
+                && finalResult.suggestions.get(0) != null
+                && safeInput.equals(finalResult.suggestions.get(0).text)) {
+            finalResult = new YandexT9ProtoModels.SuggestionsResult(
+                    finalResult.suggestions,
+                    false,
+                    finalResult.emojis,
+                    finalResult.isBlocked
+            );
         }
 
         YandexT9Diagnostics.recordSuggestions(
@@ -695,14 +729,26 @@ public final class YandexT9Engine {
             int capitalizationMode,
             boolean autocorrectEnabled
     ) {
+        if (typedInput == null || typedInput.length() < 3) {
+            return null;
+        }
         String companion = companionBilingualLocale(activeLang);
         if (companion == null || !assetManager.isLanguageDownloaded(companion)) {
             return null;
         }
-        String typedLower = typedInput.toLowerCase(Locale.ROOT);
-        if (hasExactOrPrefixMatch(primaryResult.suggestions, typedLower)) {
+        // Layer 1: Never override a confident active-locale autocorrect or strong active-locale
+        // word/prefix/morphological match (e.g. "последние" vs "последний", "сфе" vs "сфера").
+        // Separate bare verbatim echoes (e.g. primary echoing OOV "руддщ", "ctujlyz", or
+        // ["ghbdtn", "gbs"]) from real primary evidence so genuine RU<->EN recovery isn't blocked.
+        if (primaryResult.willAutocorrect) {
             return null;
         }
+        String typedLower = typedInput.toLowerCase(Locale.ROOT);
+        int primaryMatchKind = classifyPrimaryMatch(primaryResult.suggestions, typedLower);
+        if (primaryMatchKind == PRIMARY_MATCH_STRONG_REAL) {
+            return null;
+        }
+        boolean primaryHadBareEcho = (primaryMatchKind == PRIMARY_MATCH_BARE_ECHO_ONLY);
         String remapped = remapCrossLayout(typedInput, activeLang, companion);
         if (remapped == null || remapped.isEmpty()) {
             return null;
@@ -736,7 +782,7 @@ public final class YandexT9Engine {
 
         String remappedLower = remapped.toLowerCase(Locale.ROOT);
         YandexT9ProtoModels.SuggestionItem exactMatch = null;
-        boolean companionHasPrefix = false;
+        boolean companionHasStrictExtension = false;
         for (int i = 0; i < companionResult.suggestions.size(); i++) {
             YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
             if (item == null || item.text == null || item.text.isEmpty()) {
@@ -746,75 +792,215 @@ public final class YandexT9Engine {
             if (exactMatch == null && candLower.equals(remappedLower)) {
                 exactMatch = item;
             }
-            if (candLower.startsWith(remappedLower)) {
-                companionHasPrefix = true;
+            // Strict extension ONLY (longer than remappedLower): used ONLY for non-autocorrect
+            // completions in Branch (b), NEVER to confirm an echoed OOV non-word prefix like "пше"!
+            if (candLower.length() > remappedLower.length() && candLower.startsWith(remappedLower)) {
+                companionHasStrictExtension = true;
+            }
+            if (!companionHasStrictExtension && !item.additionalForms.isEmpty()) {
+                for (int f = 0; f < item.additionalForms.size(); f++) {
+                    String form = item.additionalForms.get(f);
+                    if (form == null || form.isEmpty()) {
+                        continue;
+                    }
+                    String formLower = form.toLowerCase(Locale.ROOT);
+                    if (formLower.length() > remappedLower.length()
+                            && formLower.startsWith(remappedLower)) {
+                        companionHasStrictExtension = true;
+                        break;
+                    }
+                }
             }
         }
 
-        // (a) Exact companion match: promote case-preserved remapped word to suggestions[0]
-        // (wins even if primary produced a weak typo guess on gibberish like "Руддщ" -> "Пуджа").
-        if (exactMatch != null) {
-            List<YandexT9ProtoModels.SuggestionItem> promoted =
-                    new ArrayList<>(companionResult.suggestions.size());
-            promoted.add(new YandexT9ProtoModels.SuggestionItem(
-                    remapped,
-                    exactMatch.typeFlags,
-                    exactMatch.tag,
-                    exactMatch.additionalForms
-            ));
-            for (int i = 0; i < companionResult.suggestions.size(); i++) {
-                YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
-                if (item == null || item.text == null || item.text.isEmpty()) {
-                    continue;
+        YandexT9ProtoModels.SuggestionsResult candidateCrossResult = null;
+
+        // (a) Verified real companion dictionary word (NEVER accept an echoed OOV token like
+        // "gjcktlybt" OR an echoed non-word prefix like "git"->"пше" even when "пшеница" exists!):
+        //     Layer 2: must be phonotactically plausible in companion script.
+        //     Layer 3: must be confirmed as a real dictionary word via morphological additionalForms
+        //              OR duplicate-last-char dictionary membership probe ("helloo"->"hello",
+        //              "thankss"->"thanks"; "пшее" never returns "пше", "gjcktlybtt" never
+        //              returns "gjcktlybt"!).
+        if (exactMatch != null
+                && (!exactMatch.additionalForms.isEmpty()
+                        || isPlausibleTargetWord(remappedLower, companion))) {
+            boolean confirmedRealWord = !exactMatch.additionalForms.isEmpty()
+                    || confirmWordViaDuplicateCharProbeLocked(
+                            secondary,
+                            companion,
+                            companionProx,
+                            remapped,
+                            remappedLower,
+                            boundedPoints,
+                            prevWordsInfo,
+                            capitalizationMode,
+                            packageName,
+                            fullContext
+                    );
+            if (confirmedRealWord) {
+                List<YandexT9ProtoModels.SuggestionItem> promoted =
+                        new ArrayList<>(companionResult.suggestions.size());
+                promoted.add(new YandexT9ProtoModels.SuggestionItem(
+                        remapped,
+                        exactMatch.typeFlags,
+                        exactMatch.tag,
+                        exactMatch.additionalForms
+                ));
+                for (int i = 0; i < companionResult.suggestions.size(); i++) {
+                    YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
+                    if (item == null || item.text == null || item.text.isEmpty()) {
+                        continue;
+                    }
+                    if (item.text.toLowerCase(Locale.ROOT).equals(remappedLower)) {
+                        continue;
+                    }
+                    promoted.add(applyCrossLayoutCase(item, remapped, capitalizationMode));
                 }
-                if (item.text.toLowerCase(Locale.ROOT).equals(remappedLower)) {
-                    continue;
-                }
-                promoted.add(applyCrossLayoutCase(item, remapped, capitalizationMode));
+                boolean willAc = autocorrectEnabled && typedInput.length() >= 3;
+                candidateCrossResult = new YandexT9ProtoModels.SuggestionsResult(
+                        promoted,
+                        willAc,
+                        companionResult.emojis,
+                        companionResult.isBlocked
+                );
             }
-            boolean willAc = autocorrectEnabled && typedInput.length() >= 3;
-            return new YandexT9ProtoModels.SuggestionsResult(
-                    promoted,
-                    willAc,
-                    companionResult.emojis,
-                    companionResult.isBlocked
-            );
         }
 
-        // (b) Wrong-layout typo/prefix when primary did not claim a strong autocorrect.
-        if (!primaryResult.willAutocorrect
-                && typedInput.length() >= 3
-                && (companionResult.willAutocorrect || companionHasPrefix)) {
-            List<YandexT9ProtoModels.SuggestionItem> cased =
-                    new ArrayList<>(companionResult.suggestions.size());
-            for (int i = 0; i < companionResult.suggestions.size(); i++) {
-                YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
-                if (item != null && item.text != null && !item.text.isEmpty()) {
+        // (b) Wrong-layout typo (high-confidence 1-edit, len>=5, matching first char) or strict
+        //     prefix completion (non-autocorrect suggestion bar only, e.g. "Оудд" -> "Jelly").
+        //     Never surface or auto-commit unconfirmed echoed verbatim OOV strings or loose guesses!
+        if (candidateCrossResult == null) {
+            boolean strongCompanionTypo = companionResult.willAutocorrect
+                    && typedInput.length() >= 5
+                    && isStrongCompanionTypoCorrection(
+                            companionResult.suggestions, remappedLower, companion);
+            if (strongCompanionTypo || companionHasStrictExtension) {
+                List<YandexT9ProtoModels.SuggestionItem> cased =
+                        new ArrayList<>(companionResult.suggestions.size());
+                for (int i = 0; i < companionResult.suggestions.size(); i++) {
+                    YandexT9ProtoModels.SuggestionItem item = companionResult.suggestions.get(i);
+                    if (item == null || item.text == null || item.text.isEmpty()) {
+                        continue;
+                    }
+                    String candLower = item.text.toLowerCase(Locale.ROOT);
+                    // Never surface an unconfirmed verbatim echo of remapped gibberish / non-word prefix.
+                    if (candLower.equals(remappedLower)) {
+                        continue;
+                    }
+                    if (item.additionalForms.isEmpty()
+                            && !isPlausibleTargetWord(candLower, companion)) {
+                        continue;
+                    }
                     cased.add(applyCrossLayoutCase(item, remapped, capitalizationMode));
                 }
+                if (!cased.isEmpty()) {
+                    boolean willAc = autocorrectEnabled && strongCompanionTypo;
+                    candidateCrossResult = new YandexT9ProtoModels.SuggestionsResult(
+                            cased,
+                            willAc,
+                            companionResult.emojis,
+                            companionResult.isBlocked
+                    );
+                }
             }
-            if (cased.isEmpty()) {
-                return null;
-            }
-            boolean willAc = autocorrectEnabled
-                    && companionResult.willAutocorrect
-                    && typedInput.length() >= 4;
-            return new YandexT9ProtoModels.SuggestionsResult(
-                    cased,
-                    willAc,
-                    companionResult.emojis,
-                    companionResult.isBlocked
-            );
         }
 
-        return null;
+        if (candidateCrossResult == null) {
+            return null;
+        }
+
+        // Lazy primary membership probe: if primary had a bare verbatim echo (which could be EITHER
+        // a real active word like "git"/"кек"/"привет" OR an OOV echo like "руддщ"/"ctujlyz"),
+        // verify active-language membership ONLY now that companion produced a candidate.
+        // Active language always wins when confirmed (zero extra JNI calls on normal typing).
+        if (primaryHadBareEcho) {
+            OpenedDictionary primary = openedDictionaries.get(activeLang);
+            CachedProximity primaryProxCached = proximityCache.get(activeLang);
+            long primaryProx = primaryProxCached != null ? primaryProxCached.handle : 0L;
+            if (primary != null && primary.handle != 0L
+                    && confirmWordViaDuplicateCharProbeLocked(
+                            primary,
+                            activeLang,
+                            primaryProx,
+                            typedInput,
+                            typedLower,
+                            boundedPoints,
+                            prevWordsInfo,
+                            capitalizationMode,
+                            packageName,
+                            fullContext
+                    )) {
+                return null;
+            }
+        }
+
+        return candidateCrossResult;
     }
 
-    private static boolean hasExactOrPrefixMatch(
-            List<YandexT9ProtoModels.SuggestionItem> suggestions,
-            String lowerInput
+    private boolean confirmWordViaDuplicateCharProbeLocked(
+            OpenedDictionary secondary,
+            String companion,
+            long companionProx,
+            String remapped,
+            String remappedLower,
+            List<YandexT9ProtoModels.TouchPoint> boundedPoints,
+            List<YandexT9ProtoModels.WordInfo> prevWordsInfo,
+            int capitalizationMode,
+            String packageName,
+            String fullContext
     ) {
-        if (suggestions == null || suggestions.isEmpty() || lowerInput.isEmpty()) {
+        if (remapped == null || remapped.length() < 3
+                || remappedLower == null || remappedLower.length() < 3) {
+            return false;
+        }
+        String cacheKey = (companion != null ? companion : "") + '\0' + remappedLower;
+        Boolean cached = duplicateCharProbeCache.get(cacheKey);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        char lastChar = remapped.charAt(remapped.length() - 1);
+        String probeInput = remapped + lastChar;
+        List<YandexT9ProtoModels.TouchPoint> probePoints;
+        if (boundedPoints != null && !boundedPoints.isEmpty()) {
+            List<YandexT9ProtoModels.TouchPoint> extended =
+                    new ArrayList<>(boundedPoints.size() + 1);
+            extended.addAll(boundedPoints);
+            YandexT9ProtoModels.TouchPoint lastPt =
+                    boundedPoints.get(boundedPoints.size() - 1);
+            extended.add(new YandexT9ProtoModels.TouchPoint(
+                    lastPt.x,
+                    lastPt.y,
+                    lastPt.timestampMs + 60,
+                    lastPt.pointerId
+            ));
+            probePoints = extended;
+        } else {
+            probePoints = Collections.emptyList();
+        }
+        List<Integer> probeOptions = YandexT9ProtoModels.buildOptionsArray(
+                false, capitalizationMode, true);
+        YandexT9ProtoModels.SuggestionsResult probeResult = querySingleDictionaryLocked(
+                secondary,
+                companion,
+                companionProx,
+                probeInput,
+                probePoints,
+                prevWordsInfo,
+                probeOptions,
+                packageName,
+                fullContext
+        );
+        boolean confirmed = containsExactWord(probeResult.suggestions, remappedLower);
+        duplicateCharProbeCache.put(cacheKey, Boolean.valueOf(confirmed));
+        return confirmed;
+    }
+
+    private static boolean containsExactWord(
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String targetLower
+    ) {
+        if (suggestions == null || suggestions.isEmpty() || targetLower == null || targetLower.isEmpty()) {
             return false;
         }
         for (int i = 0; i < suggestions.size(); i++) {
@@ -822,12 +1008,211 @@ public final class YandexT9Engine {
             if (item == null || item.text == null || item.text.isEmpty()) {
                 continue;
             }
-            String candLower = item.text.toLowerCase(Locale.ROOT);
-            if (candLower.equals(lowerInput) || candLower.startsWith(lowerInput)) {
+            if (item.text.toLowerCase(Locale.ROOT).equals(targetLower)) {
                 return true;
+            }
+            for (int f = 0; f < item.additionalForms.size(); f++) {
+                String form = item.additionalForms.get(f);
+                if (form != null && form.toLowerCase(Locale.ROOT).equals(targetLower)) {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    private static final int PRIMARY_MATCH_NONE = 0;
+    private static final int PRIMARY_MATCH_BARE_ECHO_ONLY = 1;
+    private static final int PRIMARY_MATCH_STRONG_REAL = 2;
+
+    /**
+     * Classifies primary-locale suggestions into:
+     * <ul>
+     *   <li>{@link #PRIMARY_MATCH_STRONG_REAL}: verified dictionary evidence in the active locale
+     *       (strict extension, morphological {@code additionalForms}, or close non-identical
+     *       morphological neighbor like {@code "последние"} vs {@code "последний"}).</li>
+     *   <li>{@link #PRIMARY_MATCH_BARE_ECHO_ONLY}: only an exact verbatim echo with empty
+     *       {@code additionalForms} (could be either a real word like {@code "git"} or an OOV echo
+     *       like {@code "руддщ"}/{@code "ctujlyz"}/{@code ["ghbdtn","gbs"]}).</li>
+     *   <li>{@link #PRIMARY_MATCH_NONE}: no active-locale match.</li>
+     * </ul>
+     */
+    private static int classifyPrimaryMatch(
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String lowerInput
+    ) {
+        if (suggestions == null || suggestions.isEmpty() || lowerInput.isEmpty()) {
+            return PRIMARY_MATCH_NONE;
+        }
+        boolean sawBareEcho = false;
+        for (int i = 0; i < suggestions.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = suggestions.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            String candLower = item.text.toLowerCase(Locale.ROOT);
+            if (candLower.equals(lowerInput)) {
+                if (!item.additionalForms.isEmpty()) {
+                    return PRIMARY_MATCH_STRONG_REAL;
+                }
+                sawBareEcho = true;
+            } else if (isStrongNonIdenticalActiveMatch(lowerInput, candLower)) {
+                return PRIMARY_MATCH_STRONG_REAL;
+            }
+            for (int f = 0; f < item.additionalForms.size(); f++) {
+                String form = item.additionalForms.get(f);
+                if (form == null || form.isEmpty()) {
+                    continue;
+                }
+                String formLower = form.toLowerCase(Locale.ROOT);
+                if (formLower.equals(lowerInput) || formLower.startsWith(lowerInput)) {
+                    return PRIMARY_MATCH_STRONG_REAL;
+                }
+            }
+        }
+        return sawBareEcho ? PRIMARY_MATCH_BARE_ECHO_ONLY : PRIMARY_MATCH_NONE;
+    }
+
+    private static boolean isStrongNonIdenticalActiveMatch(String lowerInput, String candLower) {
+        if (candLower.length() > lowerInput.length() && candLower.startsWith(lowerInput)) {
+            return true;
+        }
+        int inputLen = lowerInput.length();
+        if (inputLen >= 5 && levenshteinDistance(lowerInput, candLower) <= 1) {
+            return true;
+        }
+        return inputLen >= 6
+                && commonPrefixLength(lowerInput, candLower) >= 4
+                && levenshteinDistance(lowerInput, candLower) <= 2;
+    }
+
+    private static boolean isStrongCompanionTypoCorrection(
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String remappedLower,
+            String companionLocale
+    ) {
+        if (suggestions == null || suggestions.isEmpty()
+                || remappedLower == null || remappedLower.length() < 5) {
+            return false;
+        }
+        YandexT9ProtoModels.SuggestionItem top = suggestions.get(0);
+        if (top == null || top.text == null || top.text.isEmpty()) {
+            return false;
+        }
+        String topLower = top.text.toLowerCase(Locale.ROOT);
+        if (topLower.equals(remappedLower)) {
+            return false;
+        }
+        if (top.additionalForms.isEmpty() && !isPlausibleTargetWord(topLower, companionLocale)) {
+            return false;
+        }
+        if (topLower.charAt(0) != remappedLower.charAt(0)) {
+            return false;
+        }
+        return levenshteinDistance(remappedLower, topLower) <= 1;
+    }
+
+    /**
+     * Lightweight script/phonotactic plausibility guard rejecting obvious wrong-layout consonant
+     * gibberish (e.g. {@code "gjcktlybt"} from Russian {@code "последние"}) before ever promoting
+     * or autocorrecting a cross-layout candidate.
+     */
+    static boolean isPlausibleTargetWord(String wordLower, String targetLocale) {
+        if (wordLower == null || wordLower.isEmpty()) {
+            return false;
+        }
+        String base = extractBaseLocale(targetLocale);
+        if (wordLower.length() < 3) {
+            return true;
+        }
+        if ("en".equals(base)) {
+            int vowels = 0;
+            int consonantRun = 0;
+            int maxConsonantRun = 0;
+            for (int i = 0; i < wordLower.length(); i++) {
+                char c = wordLower.charAt(i);
+                if (!Character.isLetter(c)) {
+                    consonantRun = 0;
+                    continue;
+                }
+                if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y') {
+                    vowels++;
+                    consonantRun = 0;
+                } else {
+                    consonantRun++;
+                    if (consonantRun > maxConsonantRun) {
+                        maxConsonantRun = consonantRun;
+                    }
+                }
+            }
+            return vowels >= 1 && maxConsonantRun < 6;
+        }
+        if ("ru".equals(base)) {
+            int vowels = 0;
+            int consonantRun = 0;
+            int maxConsonantRun = 0;
+            for (int i = 0; i < wordLower.length(); i++) {
+                char c = wordLower.charAt(i);
+                if (!Character.isLetter(c)) {
+                    consonantRun = 0;
+                    continue;
+                }
+                if ("аеёиоуыэюя".indexOf(c) >= 0) {
+                    vowels++;
+                    consonantRun = 0;
+                } else if (c != 'ъ' && c != 'ь') {
+                    consonantRun++;
+                    if (consonantRun > maxConsonantRun) {
+                        maxConsonantRun = consonantRun;
+                    }
+                }
+            }
+            return vowels >= 1 && maxConsonantRun < 6;
+        }
+        return true;
+    }
+
+    private static int commonPrefixLength(String a, String b) {
+        int limit = Math.min(a.length(), b.length());
+        int i = 0;
+        while (i < limit && a.charAt(i) == b.charAt(i)) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int levenshteinDistance(String a, String b) {
+        int m = a.length();
+        int n = b.length();
+        if (m == 0) {
+            return n;
+        }
+        if (n == 0) {
+            return m;
+        }
+        if (Math.abs(m - n) > 3) {
+            return Math.abs(m - n);
+        }
+        int[] prev = new int[n + 1];
+        int[] curr = new int[n + 1];
+        for (int j = 0; j <= n; j++) {
+            prev[j] = j;
+        }
+        for (int i = 1; i <= m; i++) {
+            curr[0] = i;
+            char ca = a.charAt(i - 1);
+            for (int j = 1; j <= n; j++) {
+                int cost = (ca == b.charAt(j - 1)) ? 0 : 1;
+                int del = prev[j] + 1;
+                int ins = curr[j - 1] + 1;
+                int sub = prev[j - 1] + cost;
+                curr[j] = Math.min(Math.min(del, ins), sub);
+            }
+            int[] tmp = prev;
+            prev = curr;
+            curr = tmp;
+        }
+        return prev[n];
     }
 
     private static YandexT9ProtoModels.SuggestionItem applyCrossLayoutCase(
@@ -1177,6 +1562,8 @@ public final class YandexT9Engine {
                 );
                 nativeOps.addPersonalNGramCount(patchBytes);
                 dict.dirty = true;
+                duplicateCharProbeCache.remove(
+                        lang + '\0' + acceptedWord.trim().toLowerCase(Locale.ROOT));
             }
         } catch (Throwable t) {
             safeLogWarn("recordAcceptedWord failed for " + locale + ": " + t.getMessage());
@@ -1244,6 +1631,7 @@ public final class YandexT9Engine {
                 }
                 openedDictionaries.clear();
                 openedLocalesFast.clear();
+                duplicateCharProbeCache.clear();
             }
         } catch (Throwable t) {
             safeLogWarn("release failed: " + t.getMessage());
@@ -1433,6 +1821,7 @@ public final class YandexT9Engine {
 
     private void closeDictionaryLocked(String lang) {
         openedLocalesFast.remove(lang);
+        clearProbeCacheForLocaleLocked(lang);
         OpenedDictionary removed = openedDictionaries.remove(lang);
         if (removed != null && removed.handle != 0L) {
             try {
@@ -1441,6 +1830,19 @@ public final class YandexT9Engine {
             } catch (Throwable t) {
                 safeLogWarn("closeDictionary failed for " + lang + ": " + t.getMessage());
                 YandexT9Diagnostics.recordError("closeDictionary:" + lang, t);
+            }
+        }
+    }
+
+    private void clearProbeCacheForLocaleLocked(String lang) {
+        if (lang == null || lang.isEmpty() || duplicateCharProbeCache.isEmpty()) {
+            return;
+        }
+        String prefix = lang + '\0';
+        Iterator<String> it = duplicateCharProbeCache.keySet().iterator();
+        while (it.hasNext()) {
+            if (it.next().startsWith(prefix)) {
+                it.remove();
             }
         }
     }

@@ -244,6 +244,50 @@ public final class GboardNativeCandidateBridgeTest {
     }
 
     @Test
+    public void testStockCenterCaptureIgnoresNextWordModeAndResetsOnVerbatimChange() {
+        // Next-word bar mode (empty/null verbatim) must NEVER capture Gboard next-word text.
+        assertFalse(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", null, false, false, ""));
+        assertFalse(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", "дела", true, false, null));
+
+        // Active composing mode captures differing stock text and ignores own injected text.
+        assertTrue(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", "кек", true, false, "кек"));
+        assertFalse(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "привет", "привет", true, false, "привет"));
+
+        // Reference-identity change captures fresh Gboard setText() even when characters match
+        // lastInjectedText (e.g. Gboard keeping "как" across "ка" -> "кап" after we injected "как").
+        assertTrue(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", "как", true, true, false, "кап"));
+        assertFalse(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", "как", false, true, false, "кап"));
+        assertFalse(GboardNativeCandidateBridge.shouldCaptureStockCenterText(
+                "как", "как", true, true, false, ""));
+
+        // Synchronous UI-thread composing update clears stale captured text BEFORE Gboard receives
+        // ACTION_UP, and ignores repeated notifications for the same composing word.
+        assertTrue(GboardNativeCandidateBridge.shouldResetCapturedStockCenter("П", "Пр"));
+        assertTrue(GboardNativeCandidateBridge.shouldResetCapturedStockCenter("Привет", ""));
+        assertTrue(GboardNativeCandidateBridge.shouldResetCapturedStockCenter("", "как"));
+        assertTrue(GboardNativeCandidateBridge.shouldResetCapturedStockCenter("", ""));
+        assertFalse(GboardNativeCandidateBridge.shouldResetCapturedStockCenter("кек", "кек"));
+
+        // bindCandidates() syncs liveComposingVerbatim when empty (swipe) or when async prefix
+        // reconciliation expanded it into a longer word ending with liveComposingVerbatim, while
+        // ignoring stale shorter or Backspace-prefix binds so VSYNC capture never regresses.
+        assertTrue(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("", "привет"));
+        assertTrue(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("ление", "посление"));
+        assertTrue(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("л", "посл"));
+        assertTrue(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("Ление", "посление"));
+        assertFalse(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("посление", "посление"));
+        assertFalse(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("ке", "к"));
+        assertFalse(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("рос", "роси"));
+        assertFalse(GboardNativeCandidateBridge.shouldSyncLiveComposingFromBind("посление", ""));
+    }
+
+    @Test
     public void testTouchSlopThreshold() {
         assertTrue(GboardNativeCandidateBridge.isWithinTouchSlop(3f, 4f, 16f));
         assertTrue(GboardNativeCandidateBridge.isWithinTouchSlop(16f, 0f, 16f));

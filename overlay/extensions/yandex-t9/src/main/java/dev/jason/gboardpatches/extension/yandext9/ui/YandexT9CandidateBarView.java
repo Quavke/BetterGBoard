@@ -25,7 +25,6 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
@@ -67,17 +66,12 @@ public final class YandexT9CandidateBarView {
     private static final int PILL_HEIGHT_DP = 32;
     private static final int PILL_RADIUS_DP = 16;
 
-    private static final int MAX_TRAIL_POINTS = 28;
-    private static final int TRAIL_WINDOW_MS = 260;
-    private static final long TRAIL_FADE_OUT_MS = 140L;
-    private static final int TRAIL_MAX_ALPHA = 0xD8;
-
     private static final Typeface TYPEFACE_MEDIUM =
             Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     private static volatile ThemeTokensCache cachedThemeTokens;
     private static volatile PlacementCache cachedPlacement;
-    private static volatile int lastSampledTrailColor = 0;
+    private static volatile TrailColorCache cachedTrailColor;
 
     private YandexT9CandidateBarView() {
     }
@@ -278,7 +272,7 @@ public final class YandexT9CandidateBarView {
     public static void invalidateThemeCache() {
         cachedThemeTokens = null;
         cachedPlacement = null;
-        lastSampledTrailColor = 0;
+        cachedTrailColor = null;
     }
 
     public static void updateSwipeTrail(View softKeyboardView,
@@ -872,41 +866,50 @@ public final class YandexT9CandidateBarView {
                 rippleColor);
         cachedThemeTokens = new ThemeTokensCache(
                 headerIdentity, uiModeNight, headerWidth, tokens);
-        lastSampledTrailColor = vividAccent;
         return tokens;
     }
 
     private static int resolveSwipeTrailColor(View softKeyboardView) {
-        int cached = lastSampledTrailColor;
-        if (cached != 0) {
-            return cached;
-        }
         Context context = softKeyboardView != null ? softKeyboardView.getContext() : null;
+        int viewId = softKeyboardView != null ? System.identityHashCode(softKeyboardView) : 0;
+        int nightMode = context != null
+                ? (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                : 0;
+        TrailColorCache cache = cachedTrailColor;
+        if (cache != null
+                && cache.color != 0
+                && cache.viewId == viewId
+                && cache.nightMode == nightMode) {
+            return cache.color;
+        }
+
         boolean dark = isSystemDark(context);
         int surfaceColor = dark ? 0xFF1B1C1E : 0xFFECEFF4;
+        Integer actionFill = null;
         if (softKeyboardView != null) {
+            Resources res = softKeyboardView.getResources();
             Drawable bg = softKeyboardView.getBackground();
-            if (bg != null) {
-                Integer bgColor = extractDrawableColor(bg, softKeyboardView.getResources(), true);
-                if (bgColor != null && Color.alpha(bgColor) >= 200) {
-                    surfaceColor = opaque(bgColor);
-                    dark = relativeLuminance(surfaceColor) < 0.35f;
-                }
+            Integer bgColor = bg != null ? extractDrawableColor(bg, res, true) : null;
+            if (bgColor == null || Color.alpha(bgColor) < 200) {
+                bgColor = sampleBackingSurfaceColor(null, null, softKeyboardView, res);
             }
-            Integer actionFill = sampleActionKeyFillColor(softKeyboardView, surfaceColor);
-            if (actionFill != null) {
-                int vivid = ensureVividAccent(context, actionFill, surfaceColor, dark);
-                lastSampledTrailColor = vivid;
-                return vivid;
+            if (bgColor != null && Color.alpha(bgColor) >= 200) {
+                surfaceColor = opaque(bgColor);
+                dark = relativeLuminance(surfaceColor) < 0.35f;
             }
+            actionFill = sampleActionKeyFillColor(softKeyboardView, surfaceColor);
         }
+
+        Integer monet = null;
         if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Integer monet = Api31ColorHelper.getSystemAccent(context, dark);
-            if (monet != null) {
-                return ensureVividAccent(context, monet, surfaceColor, dark);
-            }
+            monet = Api31ColorHelper.getSystemAccent(context, dark);
         }
-        return dark ? 0xFF8AB4F8 : 0xFF1A73E8;
+
+        int resolved = SwipeTrailGeometry.resolveTrailColor(actionFill, monet, surfaceColor, dark);
+        if (softKeyboardView != null) {
+            cachedTrailColor = new TrailColorCache(viewId, nightMode, resolved);
+        }
+        return resolved;
     }
 
     private static int ensureVividAccent(
@@ -1465,12 +1468,6 @@ public final class YandexT9CandidateBarView {
         return Math.max(1, Math.round(value * density));
     }
 
-    private static float dpFloat(Context context, float value) {
-        float density = context != null
-                ? context.getResources().getDisplayMetrics().density : 1f;
-        return value * density;
-    }
-
     private static void runSafely(Runnable action) {
         if (action == null) {
             return;
@@ -2010,185 +2007,6 @@ public final class YandexT9CandidateBarView {
     }
 
     // -------------------------------------------------------------------------
-    // Polished Native Tapered Swipe Trail
-    // -------------------------------------------------------------------------
-
-    private static final class SwipeTrailView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path segmentPath = new Path();
-        private final List<YandexT9ProtoModels.TouchPoint> visiblePoints =
-                new ArrayList<>(MAX_TRAIL_POINTS);
-        private final float minStrokePx;
-        private final float maxStrokePx;
-        private int baseRgb;
-        private boolean fadingOut;
-
-        SwipeTrailView(Context context, int color) {
-            super(context);
-            setClickable(false);
-            setFocusable(false);
-            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            minStrokePx = Math.max(1f, dpFloat(context, 1.5f));
-            maxStrokePx = Math.max(minStrokePx + 1f, dpFloat(context, 7.5f));
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeJoin(Paint.Join.ROUND);
-            baseRgb = color & 0x00FFFFFF;
-        }
-
-        void setTrailColor(int color) {
-            int rgb = color & 0x00FFFFFF;
-            if (baseRgb != rgb) {
-                baseRgb = rgb;
-                invalidate();
-            }
-        }
-
-        void setPoints(List<YandexT9ProtoModels.TouchPoint> rawPoints) {
-            if (fadingOut) {
-                animate().cancel();
-                fadingOut = false;
-            }
-            if (getAlpha() < 1f) {
-                setAlpha(1f);
-            }
-            if (getVisibility() != View.VISIBLE) {
-                setVisibility(View.VISIBLE);
-            }
-            visiblePoints.clear();
-            if (rawPoints != null && rawPoints.size() >= 2) {
-                int total = rawPoints.size();
-                int newestTs = rawPoints.get(total - 1).timestampMs;
-                int startIdx = Math.max(0, total - MAX_TRAIL_POINTS);
-                while (startIdx < total - 2
-                        && (newestTs - rawPoints.get(startIdx).timestampMs) > TRAIL_WINDOW_MS) {
-                    startIdx++;
-                }
-                for (int i = startIdx; i < total; i++) {
-                    visiblePoints.add(rawPoints.get(i));
-                }
-            }
-            invalidate();
-        }
-
-        void fadeOutAndClear() {
-            if (visiblePoints.isEmpty()) {
-                cancelAndClearImmediately();
-                return;
-            }
-            if (!isAttachedToWindow()) {
-                cancelAndClearImmediately();
-                return;
-            }
-            if (fadingOut) {
-                return;
-            }
-            fadingOut = true;
-            animate().cancel();
-            animate()
-                    .alpha(0f)
-                    .setDuration(TRAIL_FADE_OUT_MS)
-                    .withEndAction(() -> {
-                        if (fadingOut) {
-                            fadingOut = false;
-                            visiblePoints.clear();
-                            setVisibility(View.GONE);
-                            setAlpha(1f);
-                        }
-                    })
-                    .start();
-        }
-
-        void cancelAndClearImmediately() {
-            animate().cancel();
-            fadingOut = false;
-            visiblePoints.clear();
-            setAlpha(1f);
-            setVisibility(View.GONE);
-            invalidate();
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent event) {
-            return false;
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            int count = visiblePoints.size();
-            if (count < 2) {
-                return;
-            }
-            int newestTs = visiblePoints.get(count - 1).timestampMs;
-            float invCount = 1f / (count - 1);
-
-            YandexT9ProtoModels.TouchPoint p0 = visiblePoints.get(0);
-            YandexT9ProtoModels.TouchPoint p1 = visiblePoints.get(1);
-
-            if (count == 2) {
-                drawTaperedSegment(canvas, p0.x, p0.y, p1.x, p1.y, p1.x, p1.y, false, 1f);
-                return;
-            }
-
-            float prevX = p0.x;
-            float prevY = p0.y;
-            float firstMidX = (p0.x + p1.x) * 0.5f;
-            float firstMidY = (p0.y + p1.y) * 0.5f;
-            float t0 = computeProgress(0, invCount, newestTs, p0.timestampMs);
-            drawTaperedSegment(canvas, prevX, prevY, firstMidX, firstMidY, firstMidX, firstMidY,
-                    false, t0);
-            prevX = firstMidX;
-            prevY = firstMidY;
-
-            for (int i = 1; i < count - 1; i++) {
-                YandexT9ProtoModels.TouchPoint curr = visiblePoints.get(i);
-                YandexT9ProtoModels.TouchPoint next = visiblePoints.get(i + 1);
-                float nextMidX = (curr.x + next.x) * 0.5f;
-                float nextMidY = (curr.y + next.y) * 0.5f;
-                float t = computeProgress(i, invCount, newestTs, curr.timestampMs);
-                drawTaperedSegment(canvas, prevX, prevY, curr.x, curr.y, nextMidX, nextMidY,
-                        true, t);
-                prevX = nextMidX;
-                prevY = nextMidY;
-            }
-
-            YandexT9ProtoModels.TouchPoint last = visiblePoints.get(count - 1);
-            drawTaperedSegment(canvas, prevX, prevY, last.x, last.y, last.x, last.y, false, 1f);
-        }
-
-        private float computeProgress(int index, float invCount, int newestTs, int pointTs) {
-            float indexProgress = index * invCount;
-            int age = Math.max(0, newestTs - pointTs);
-            float timeProgress = Math.max(0f, 1f - (age / (float) TRAIL_WINDOW_MS));
-            return Math.max(0f, Math.min(1f, indexProgress * 0.65f + timeProgress * 0.35f));
-        }
-
-        private void drawTaperedSegment(
-                Canvas canvas,
-                float startX, float startY,
-                float ctrlX, float ctrlY,
-                float endX, float endY,
-                boolean quadratic,
-                float progress) {
-            int alpha = Math.round(TRAIL_MAX_ALPHA * progress);
-            if (alpha <= 2) {
-                return;
-            }
-            paint.setColor(baseRgb | (alpha << 24));
-            paint.setStrokeWidth(minStrokePx + (maxStrokePx - minStrokePx) * progress);
-            segmentPath.reset();
-            segmentPath.moveTo(startX, startY);
-            if (quadratic) {
-                segmentPath.quadTo(ctrlX, ctrlY, endX, endY);
-            } else {
-                segmentPath.lineTo(endX, endY);
-            }
-            canvas.drawPath(segmentPath, paint);
-        }
-    }
-
-    // -------------------------------------------------------------------------
     // API-Guarded Helpers (API 26 NewApi Lint & ART Verifier Safe)
     // -------------------------------------------------------------------------
 
@@ -2367,6 +2185,18 @@ public final class YandexT9CandidateBarView {
             this.uiModeNight = uiModeNight;
             this.headerWidth = headerWidth;
             this.tokens = tokens;
+        }
+    }
+
+    private static final class TrailColorCache {
+        final int viewId;
+        final int nightMode;
+        final int color;
+
+        TrailColorCache(int viewId, int nightMode, int color) {
+            this.viewId = viewId;
+            this.nightMode = nightMode;
+            this.color = color;
         }
     }
 }

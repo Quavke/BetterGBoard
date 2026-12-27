@@ -532,6 +532,11 @@ public class YandexT9EngineSessionTest {
                                 new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null),
                                 new YandexT9ProtoModels.SuggestionItem("hello's", 1, "main", null)),
                         false, null, false)));
+        fakeOps.routedResponses.put("en:helloo", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null)),
+                        true, null, false)));
         fakeOps.routedResponses.put("en:ghbdtn", YandexT9ProtoModels.encodeGetSuggestionsResult(
                 new YandexT9ProtoModels.SuggestionsResult(
                         Collections.singletonList(
@@ -543,6 +548,11 @@ public class YandexT9EngineSessionTest {
                                 new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null),
                                 new YandexT9ProtoModels.SuggestionItem("приветик", 1, "main", null)),
                         false, null, false)));
+        fakeOps.routedResponses.put("ru:приветт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                        true, null, false)));
         fakeOps.routedResponses.put("ru:сфе", YandexT9ProtoModels.encodeGetSuggestionsResult(
                 new YandexT9ProtoModels.SuggestionsResult(
                         Collections.singletonList(
@@ -612,6 +622,473 @@ public class YandexT9EngineSessionTest {
         // 6. Release frees ALL 4 proximity handles (2 primary + 2 companion) -> zero leaks!
         engine.release();
         assertEquals(4, fakeOps.releasedProximityHandles.size());
+    }
+
+    @Test
+    public void crossLayoutRejectsEchoedOovGibberishShortWordsAndStrongPrimaryMatches()
+            throws Exception {
+        TestFixture fixture = createFixture(true, true, true);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+        List<YandexT9ProtoModels.KeyRect> ruKeys = YandexT9Engine.buildSyntheticRussianKeys();
+        List<YandexT9ProtoModels.KeyRect> enKeys = YandexT9Engine.buildSyntheticEnglishKeys();
+        engine.updateKeyboardLayout("ru", "ru_std", 1080, 720, 90, 140, ruKeys);
+        engine.updateKeyboardLayout("en", "en_std", 1080, 720, 108, 140, enKeys);
+
+        // Pure plausibility sanity checks
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("gjcktlybt", "en"));
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("ghbdtnbrb", "en"));
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("kjk", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("hello", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("thanks", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("привет", "ru"));
+
+        // 1. Real video bug repro ("последние" -> must NEVER become "gjcktlybt"!):
+        //    (a) Primary returns morphological lemma "последний" -> Layer 1 blocks companion query!
+        fakeOps.routedResponses.put("ru:последние", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("последний", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:gjcktlybt", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("gjcktlybt", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:gjcktlybtt", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("gjcktlybtt", 0, "", null)),
+                        false, null, false)));
+        int callsBefore = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult poslednieRes = engine.querySuggestions(
+                "ru", "последние", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("Strong Russian morphological match must not invoke companion query",
+                callsBefore + 1, fakeOps.suggestionsCalls);
+        assertEquals("последний", poslednieRes.suggestions.get(0).text);
+        assertFalse(poslednieRes.willAutocorrect);
+
+        //    (b) Even when primary returns NO match at all, echoed OOV "gjcktlybt" MUST be rejected!
+        fakeOps.routedResponses.put("ru:последние", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        YandexT9ProtoModels.SuggestionsResult emptyPrimaryPoslednie = engine.querySuggestions(
+                "ru", "последние", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Echoed OOV 'gjcktlybt' must never be promoted or shown",
+                emptyPrimaryPoslednie.suggestions.isEmpty());
+        assertFalse(emptyPrimaryPoslednie.willAutocorrect);
+
+        // 2. Vowel-containing Russian slang ("ваще" -> "dfot"):
+        //    Companion echoes "dfot", probe "dfott" returns "foot" (NOT "dfot") -> REJECTED!
+        fakeOps.routedResponses.put("ru:ваще", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:dfot", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("dfot", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:dfott", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("foot", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult vascheRes = engine.querySuggestions(
+                "ru", "ваще", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("OOV echo 'dfot' must fail duplicate-char probe and never replace 'ваще'",
+                vascheRes.suggestions.isEmpty());
+        assertFalse(vascheRes.willAutocorrect);
+
+        // 3. Loose companion fuzzy guess with mismatched first char ("фигня" -> "abuys" -> "buys") rejected!
+        fakeOps.routedResponses.put("ru:фигня", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:abuys", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("buys", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult fignyaRes = engine.querySuggestions(
+                "ru", "фигня", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("Loose wrong-layout typo guess must not autocorrect normal slang",
+                fignyaRes.willAutocorrect);
+        assertTrue(fignyaRes.suggestions.isEmpty());
+
+        // 4. Primary additionalForms match protects active-locale word without querying companion!
+        fakeOps.routedResponses.put("ru:привета", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
+                                "привет", 1, "main", Collections.singletonList("привета"))),
+                        false, null, false)));
+        int callsBeforeForm = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult formRes = engine.querySuggestions(
+                "ru", "привета", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals(callsBeforeForm + 1, fakeOps.suggestionsCalls);
+        assertEquals("привет", formRes.suggestions.get(0).text);
+
+        // 5. Short 2-char words ("ок" -> "jr") NEVER invoke cross-layout fallback!
+        fakeOps.routedResponses.put("ru:ок", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        int callsBeforeShort = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult shortRes = engine.querySuggestions(
+                "ru", "ок", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("2-char inputs must never query companion dictionary",
+                callsBeforeShort + 1, fakeOps.suggestionsCalls);
+        assertFalse(shortRes.willAutocorrect);
+
+        // 6. Genuine standalone wrong-layout word ("ерфтлы" -> "thanks") with no extensions
+        //    confirmed via duplicate-last-char probe ("thankss" -> "thanks") STILL autocorrects!
+        fakeOps.routedResponses.put("ru:ерфтлы", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:thanks", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("thanks", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:thankss", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("thanks", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult thanksRes = engine.querySuggestions(
+                "ru", "ерфтлы", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Verified real companion word must autocorrect cleanly", thanksRes.willAutocorrect);
+        assertEquals("thanks", thanksRes.suggestions.get(0).text);
+
+        // 7. Exact character-for-character match from primary never reports willAutocorrect=true!
+        fakeOps.routedResponses.put("ru:привет", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult exactRes = engine.querySuggestions(
+                "ru", "привет", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("Exact match must clear willAutocorrect at engine boundary", exactRes.willAutocorrect);
+        assertEquals("привет", exactRes.suggestions.get(0).text);
+
+        // 8. Primary OOV echoes (even with active-script vowels or >1 suggestions!) must NOT
+        //    block genuine wrong-layout recovery:
+        //    (a) EN "ghbdtn" echoing ["ghbdtn", "gbs"] -> RU "привет"
+        fakeOps.routedResponses.put("en:ghbdtn", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("ghbdtn", 0, "", null),
+                                new YandexT9ProtoModels.SuggestionItem("gbs", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:ghbdtnn", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("ghbdtnn", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:привет", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem("приветик", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:приветт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult echoedWrongLayout = engine.querySuggestions(
+                "en", "ghbdtn", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Echoed OOV ['ghbdtn','gbs'] on EN must still recover to 'привет'",
+                echoedWrongLayout.willAutocorrect);
+        assertEquals("привет", echoedWrongLayout.suggestions.get(0).text);
+
+        //    (b) RU "руддщ" (contains vowel 'у'!) echoing ["руддщ"] -> EN "hello"
+        fakeOps.routedResponses.put("ru:руддщ", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("руддщ", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:руддщщ", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("руддщщ", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:hello", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:helloo", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("hello", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult echoedRuHello = engine.querySuggestions(
+                "ru", "руддщ", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Echoed OOV 'руддщ' (with vowel 'у') must recover to 'hello'",
+                echoedRuHello.willAutocorrect);
+        assertEquals("hello", echoedRuHello.suggestions.get(0).text);
+
+        //    (c) EN "ctujlyz" (contains vowels 'u','y'!) echoing ["ctujlyz"] -> RU "сегодня"
+        fakeOps.routedResponses.put("en:ctujlyz", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("ctujlyz", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:ctujlyzz", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("ctujlyzz", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:сегодня", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("сегодня", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:сегодняя", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("сегодня", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult echoedEnSegodnya = engine.querySuggestions(
+                "en", "ctujlyz", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Echoed OOV 'ctujlyz' (with vowels 'u','y') must recover to 'сегодня'",
+                echoedEnSegodnya.willAutocorrect);
+        assertEquals("сегодня", echoedEnSegodnya.suggestions.get(0).text);
+
+        // 9. QA P0 #2 counterexample: EN "git" (and OOV "pdf"/"hex") must NEVER autocorrect to
+        //    echoed non-word Russian prefix "пше" even when companion has strict extensions
+        //    ("пшеница", "пшено")!
+        fakeOps.routedResponses.put("en:git", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("git", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:gitt", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("git", 1, "main", null)),
+                        true, null, false)));
+        fakeOps.routedResponses.put("ru:пше", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("пше", 0, "", null),
+                                new YandexT9ProtoModels.SuggestionItem("пшеница", 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem("пшено", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:пшее", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("пшено", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult gitRes = engine.querySuggestions(
+                "en", "git", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("EN 'git' must NEVER autocorrect to RU prefix 'пше'", gitRes.willAutocorrect);
+        assertEquals("Active EN word 'git' confirmed via lazy primary probe must win",
+                "git", gitRes.suggestions.get(0).text);
+
+        // Even if "git" is completely OOV in EN (primary empty), unconfirmed RU prefix "пше"
+        // MUST NOT be promoted or autocorrected (only non-autocorrect extensions "пшеница"/"пшено").
+        fakeOps.routedResponses.put("en:git", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        YandexT9ProtoModels.SuggestionsResult oovGitRes = engine.querySuggestions(
+                "en", "git", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("OOV prefix 'пше' with strict extensions must NEVER set willAutocorrect=true",
+                oovGitRes.willAutocorrect);
+        assertFalse("Unconfirmed echo 'пше' must be excluded from Branch (b) candidates",
+                "пше".equals(oovGitRes.suggestions.get(0).text));
+        assertEquals("пшеница", oovGitRes.suggestions.get(0).text);
+
+        engine.release();
+    }
+
+    @Test
+    public void duplicateCharProbeCachePreservesBilingualHomographsAndPlausibilityExemptsMorphology()
+            throws Exception {
+        TestFixture fixture = createFixture(true, true, true);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+        List<YandexT9ProtoModels.KeyRect> ruKeys = YandexT9Engine.buildSyntheticRussianKeys();
+        List<YandexT9ProtoModels.KeyRect> enKeys = YandexT9Engine.buildSyntheticEnglishKeys();
+        engine.updateKeyboardLayout("ru", "ru_std", 1080, 720, 90, 140, ruKeys);
+        engine.updateKeyboardLayout("en", "en_std", 1080, 720, 108, 140, enKeys);
+
+        // 1. Plausibility ceiling (< 6 for EN): real 5-consonant-cluster English words pass,
+        //    6-consonant gibberish ("gjcktlybt") and 0-vowel gibberish ("ghbdtnbrb") stay rejected.
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("strengths", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("lengths", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("twelfths", "en"));
+        assertTrue(YandexT9Engine.isPlausibleTargetWord("matchstick", "en"));
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("gjcktlybt", "en"));
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("ghbdtnbrb", "en"));
+        assertFalse(YandexT9Engine.isPlausibleTargetWord("latchstring", "en"));
+
+        // End-to-end: RU "ыекутперы" -> EN "strengths" promotes cleanly now that ceiling is < 6.
+        assertEquals("strengths", YandexT9Engine.remapCrossLayout("ыекутперы", "ru", "en"));
+        fakeOps.routedResponses.put("ru:ыекутперы", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:strengths", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("strengths", 1, "main", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:strengthss", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("strengths", 1, "main", null)),
+                        true, null, false)));
+        YandexT9ProtoModels.SuggestionsResult strengthsRes = engine.querySuggestions(
+                "ru", "ыекутперы", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Real 5-consonant EN word 'strengths' must promote cross-layout",
+                strengthsRes.willAutocorrect);
+        assertEquals("strengths", strengthsRes.suggestions.get(0).text);
+
+        // 2. Explicit dictionary morphology (!additionalForms.isEmpty()) exempts real compounds
+        //    with 6-consonant clusters (e.g. "latchstring") from isPlausibleTargetWord rejection,
+        //    while bare OOV "gjcktlybt" stays rejected.
+        assertEquals("latchstring", YandexT9Engine.remapCrossLayout("дфесрыекштп", "ru", "en"));
+        fakeOps.routedResponses.put("ru:дфесрыекштп", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:latchstring", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
+                                "latchstring", 1, "main",
+                                Collections.singletonList("latchstrings"))),
+                        false, null, false)));
+        YandexT9ProtoModels.SuggestionsResult morphExact = engine.querySuggestions(
+                "ru", "дфесрыекштп", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertTrue("Candidate with explicit additionalForms must be exempted in Branch (a)",
+                morphExact.willAutocorrect);
+        assertEquals("latchstring", morphExact.suggestions.get(0).text);
+
+        // Branch (b) exemption: strict extension carrying explicit additionalForms survives filter.
+        assertEquals("latchstrin", YandexT9Engine.remapCrossLayout("дфесрыекшт", "ru", "en"));
+        fakeOps.routedResponses.put("ru:дфесрыекшт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:latchstrin", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem("latchstrin", 0, "", null),
+                                new YandexT9ProtoModels.SuggestionItem("latchstrings", 1, "main",
+                                        Collections.singletonList("latchstring"))),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:latchstrinn", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        YandexT9ProtoModels.SuggestionsResult morphBranchB = engine.querySuggestions(
+                "ru", "дфесрыекшт", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse(morphBranchB.willAutocorrect);
+        assertFalse("Branch (b) candidate with additionalForms must not be hard-dropped",
+                morphBranchB.suggestions.isEmpty());
+        assertEquals("latchstrings", morphBranchB.suggestions.get(0).text);
+
+        // 3. Bilingual homograph EN "her" <-> RU "рук" + bounded duplicate-char probe cache hit:
+        assertEquals("рук", YandexT9Engine.remapCrossLayout("her", "en", "ru"));
+        fakeOps.routedResponses.put("en:her", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("her", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:herr", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("her", 1, "main", null)),
+                        true, null, false)));
+        fakeOps.routedResponses.put("ru:рук", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("рук", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("ru:рукк", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("рук", 1, "main", null)),
+                        true, null, false)));
+
+        fakeOps.queriedKeys.clear();
+        YandexT9ProtoModels.SuggestionsResult enHer1 = engine.querySuggestions(
+                "en", "her", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("Active EN homograph 'her' must not be replaced by RU 'рук'",
+                enHer1.willAutocorrect);
+        assertEquals("her", enHer1.suggestions.get(0).text);
+        assertEquals(1, countKey(fakeOps.queriedKeys, "ru:рукк"));
+        assertEquals(1, countKey(fakeOps.queriedKeys, "en:herr"));
+
+        // Second query for EN "her": hits probe cache -> ZERO extra duplicate-char JNI probes!
+        int callsBeforeRepeat = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult enHer2 = engine.querySuggestions(
+                "en", "her", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse(enHer2.willAutocorrect);
+        assertEquals("her", enHer2.suggestions.get(0).text);
+        assertEquals("Repeat query must only invoke primary + companion (0 extra probe JNI calls)",
+                callsBeforeRepeat + 2, fakeOps.suggestionsCalls);
+        assertEquals(1, countKey(fakeOps.queriedKeys, "ru:рукк"));
+        assertEquals(1, countKey(fakeOps.queriedKeys, "en:herr"));
+
+        // Mirror homograph RU "рук": active RU "рук" wins AND reuses both cached probes (0 extra probes)!
+        int callsBeforeRuRuk = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult ruRuk = engine.querySuggestions(
+                "ru", "рук", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertFalse("Active RU homograph 'рук' must not be replaced by EN 'her'",
+                ruRuk.willAutocorrect);
+        assertEquals("рук", ruRuk.suggestions.get(0).text);
+        assertEquals(callsBeforeRuRuk + 2, fakeOps.suggestionsCalls);
+        assertEquals(1, countKey(fakeOps.queriedKeys, "ru:рукк"));
+        assertEquals(1, countKey(fakeOps.queriedKeys, "en:herr"));
+
+        // 4. Negative probe caching + personal-dictionary invalidation + release() teardown clear:
+        fakeOps.routedResponses.put("ru:ваще", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                YandexT9ProtoModels.SuggestionsResult.empty()));
+        fakeOps.routedResponses.put("en:dfot", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("dfot", 0, "", null)),
+                        false, null, false)));
+        fakeOps.routedResponses.put("en:dfott", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("foot", 1, "main", null)),
+                        true, null, false)));
+
+        engine.querySuggestions("ru", "ваще", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        engine.querySuggestions("ru", "ваще", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("Negative OOV probe must be cached across repeated queries",
+                1, countKey(fakeOps.queriedKeys, "en:dfott"));
+
+        // Accepting word into personal dict invalidates its cached probe entry
+        engine.recordAcceptedWord("en", "dfot", "dfot", "", false);
+        engine.querySuggestions("ru", "ваще", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("Personal dictionary acceptance must invalidate cached probe entry",
+                2, countKey(fakeOps.queriedKeys, "en:dfott"));
+
+        // release() clears the probe cache completely; reopening re-probes once.
+        engine.release();
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+        engine.updateKeyboardLayout("ru", "ru_std", 1080, 720, 90, 140, ruKeys);
+        engine.updateKeyboardLayout("en", "en_std", 1080, 720, 108, 140, enKeys);
+        engine.querySuggestions("ru", "ваще", Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false);
+        assertEquals("release() must clear duplicate-char probe cache",
+                3, countKey(fakeOps.queriedKeys, "en:dfott"));
+
+        engine.release();
     }
 
     @Test
@@ -894,6 +1371,16 @@ public class YandexT9EngineSessionTest {
         return count;
     }
 
+    private static int countKey(List<String> keys, String target) {
+        int count = 0;
+        for (int i = 0; i < keys.size(); i++) {
+            if (target.equals(keys.get(i))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private static final class FakeNativeOps implements YandexT9Engine.NativeOps {
         int loadLibraryCalls;
         int multiAutoccInitCalls;
@@ -904,6 +1391,7 @@ public class YandexT9EngineSessionTest {
         final List<Long> closedDictionaryHandles = new ArrayList<>();
         final List<Long> createdProximityHandles = new ArrayList<>();
         final List<Long> releasedProximityHandles = new ArrayList<>();
+        final List<String> queriedKeys = new ArrayList<>();
         final Map<String, byte[]> routedResponses = new LinkedHashMap<>();
         int personalPatchCalls;
         int savePersonalCalls;
@@ -1002,6 +1490,7 @@ public class YandexT9EngineSessionTest {
                     }
                 }
                 String key = reqLocale + ":" + reqInput.toLowerCase(java.util.Locale.ROOT);
+                queriedKeys.add(key);
                 byte[] routed = routedResponses.get(key);
                 if (routed != null) {
                     return routed;

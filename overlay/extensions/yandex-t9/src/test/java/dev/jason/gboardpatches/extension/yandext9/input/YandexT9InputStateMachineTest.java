@@ -2108,6 +2108,760 @@ public final class YandexT9InputStateMachineTest {
         assertEquals(Collections.singletonList("ru"), retryEngine.warmedUpLocales);
     }
 
+    @Test
+    public void testCorrectlySpelledWordNeverDeletesOrRewritesOnSpacePunctuationOrEnter() {
+        FakeEngine engine = new FakeEngine("ru", "en");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
+        GboardKeyLayoutInspector.KeyInfo ruSpace = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo enSpace = findKeyByKind(
+                enLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo ruDot = findKeyByText(ruLayout, ".");
+        GboardKeyLayoutInspector.KeyInfo ruEnter = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.ENTER);
+        assertNotNull(ruSpace);
+        assertNotNull(enSpace);
+        assertNotNull(ruDot);
+        assertNotNull(ruEnter);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        long t = 1000L;
+
+        // 1. Correctly spelled Russian word + Space with matching stock center -> native pass-through, 0 deletes
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        ui.nativeCenterCandidateText = "привет";
+        for (String ch : new String[] {"п", "р", "и", "в", "е", "т"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        int deletesBefore = editor.deleteCount;
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruSpace.centerX(), ruSpace.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruSpace.centerX(), ruSpace.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        t += 100L;
+        assertEquals("привет ", editor.getFullText());
+        assertEquals("Matching word Space must perform ZERO deletes", deletesBefore, editor.deleteCount);
+
+        // 2. Correctly spelled Russian word + Space when stock Delight5 would mutate ("кек" vs "как"):
+        //    MUST intercept Space AND preserve "кек" via finishComposingText() + commitText(" ") with ZERO delete!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("кек", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        ui.nativeCenterCandidateText = "как";
+        for (String ch : new String[] {"к", "е", "к"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        int finishesBefore = editor.finishComposingCount;
+        editor.committedTexts.clear();
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruSpace.centerX(), ruSpace.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruSpace.centerX(), ruSpace.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привет кек ", editor.getFullText());
+        assertEquals("Stock-mutate protection on Space must perform ZERO deleteSurroundingText",
+                deletesBefore, editor.deleteCount);
+        assertTrue("Stock-mutate protection must call finishComposingText",
+                editor.finishComposingCount > finishesBefore);
+        assertEquals("Must commit ONLY the space delimiter, never rewrite the whole word",
+                Collections.singletonList(" "), editor.committedTexts);
+        assertEquals(0, editor.activeBatchDepth);
+
+        // 3. Correctly spelled English word + Space when stock Delight5 would mutate -> ZERO delete!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("hello", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        ui.nativeCenterCandidateText = "jello";
+        for (String ch : new String[] {"h", "e", "l", "l", "o"}) {
+            assertFalse(tapLetterPassThrough(controller, enLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        editor.committedTexts.clear();
+        assertFalse(controller.onTouchEvent(enLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, enSpace.centerX(), enSpace.centerY(), t));
+        assertTrue(controller.onTouchEvent(enLayout, editor, YandexT9InputController.ACTION_UP,
+                0, enSpace.centerX(), enSpace.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привет кек hello ", editor.getFullText());
+        assertEquals("English stock-mutate protection must perform ZERO deletes",
+                deletesBefore, editor.deleteCount);
+        assertEquals(Collections.singletonList(" "), editor.committedTexts);
+
+        // 4. Correctly spelled word + clause punctuation '.' when stock Delight5 would mutate -> ZERO delete!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("дела", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        ui.nativeCenterCandidateText = "дело";
+        for (String ch : new String[] {"д", "е", "л", "а"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        editor.committedTexts.clear();
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruDot.centerX(), ruDot.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruDot.centerX(), ruDot.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привет кек hello дела.", editor.getFullText());
+        assertEquals("Stock-mutate protection on punctuation must perform ZERO deletes",
+                deletesBefore, editor.deleteCount);
+        assertEquals(Collections.singletonList("."), editor.committedTexts);
+
+        // 5. Correctly spelled word + Enter -> passes through natively with ZERO delete!
+        editor.commitText(" ", 1);
+        ui.nativeCenterCandidateText = "другое";
+        for (String ch : new String[] {"д", "а"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruEnter.centerX(), ruEnter.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruEnter.centerX(), ruEnter.centerY(), t + 30L));
+        editor.commitText("\n", 1);
+        t += 100L;
+        assertEquals("Enter must perform ZERO deletes", deletesBefore, editor.deleteCount);
+
+        // 6. Editor already has exact capitalized "Привет" while composingWord tracked lowercase "привет":
+        //    engine autocorrects to "Привет" -> MUST NOT delete+rewrite identical editor text!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("Привет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        ui.nativeCenterCandidateText = null;
+        String[] rawLower = new String[] {"п", "р", "и", "в", "е", "т"};
+        String[] editorCased = new String[] {"П", "р", "и", "в", "е", "т"};
+        for (int i = 0; i < rawLower.length; i++) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, rawLower[i], editorCased[i], t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        editor.committedTexts.clear();
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruSpace.centerX(), ruSpace.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruSpace.centerX(), ruSpace.centerY(), t + 30L));
+        t += 100L;
+        assertTrue(editor.getFullText().endsWith("\nПривет "));
+        assertEquals("Already-matching editor word must NOT be deleted and rewritten",
+                deletesBefore, editor.deleteCount);
+        assertEquals(Collections.singletonList(" "), editor.committedTexts);
+
+        // 7. Genuine typo ("привеи" -> "привет") MUST still autocorrect atomically in a batch edit!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"п", "р", "и", "в", "е", "и"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        deletesBefore = editor.deleteCount;
+        int batchesBefore = editor.batchEditCount;
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, ruSpace.centerX(), ruSpace.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, ruSpace.centerX(), ruSpace.centerY(), t + 30L));
+        assertTrue("Genuine typo must still autocorrect", editor.getFullText().endsWith("Привет привет "));
+        assertEquals("Genuine typo must delete once", deletesBefore + 1, editor.deleteCount);
+        assertTrue("Autocorrect must run in atomic batch edit", editor.batchEditCount > batchesBefore);
+        assertEquals(0, editor.activeBatchDepth);
+    }
+
+    @Test
+    public void testBackspaceHoldResumingWordReconcilesFullPrefixAndPreventsPartialReplacement() {
+        // Pure helper unit checks
+        assertEquals("", YandexT9InputController.extractTrailingWordToken(""));
+        assertEquals("", YandexT9InputController.extractTrailingWordToken("привет "));
+        assertEquals("", YandexT9InputController.extractTrailingWordToken("привет."));
+        assertEquals("", YandexT9InputController.extractTrailingWordToken("слово -"));
+        assertEquals("посление", YandexT9InputController.extractTrailingWordToken("дорешиваю посление"));
+        assertEquals("кто-то", YandexT9InputController.extractTrailingWordToken("сказал кто-то"));
+        assertEquals("don't", YandexT9InputController.extractTrailingWordToken("I don't"));
+        assertEquals("Leading '-' must not be eaten as part of word token",
+                "привкт", YandexT9InputController.extractTrailingWordToken("сказал -привкт"));
+        assertEquals("Leading '\\'' must not be eaten as part of word token",
+                "hello", YandexT9InputController.extractTrailingWordToken("'hello"));
+        assertEquals("Leading typographic quote must not be eaten",
+                "hello", YandexT9InputController.extractTrailingWordToken("\u2019hello"));
+        assertEquals("пос", YandexT9InputController.resolveUntrackedEditorPrefix("пос", "л"));
+        assertEquals("пос", YandexT9InputController.resolveUntrackedEditorPrefix("посление", "ление"));
+        assertEquals("", YandexT9InputController.resolveUntrackedEditorPrefix("оа", "оаоао"));
+        assertEquals("", YandexT9InputController.resolveUntrackedEditorPrefix("оаоао", "оаоао"));
+        assertEquals("1-char hit-bias must never be treated as prefix",
+                "", YandexT9InputController.resolveUntrackedEditorPrefix("g", "h"));
+        assertEquals("Same-length hit-bias must never be treated as prefix",
+                "", YandexT9InputController.resolveUntrackedEditorPrefix("приват", "привпт"));
+        assertEquals("росси", YandexT9InputController.reconcileSecondTapWord("росс", "роси"));
+        assertEquals("росси", YandexT9InputController.reconcileSecondTapWord("росси", "роси"));
+        assertEquals("дед", YandexT9InputController.reconcileSecondTapWord("де", "ед"));
+        assertEquals("дед", YandexT9InputController.reconcileSecondTapWord("дед", "ед"));
+
+        // Repro of user bug #1: type "посление", hold-Backspace down to "пос" (wiping composingWord),
+        // then type "ление" -> controller MUST reconcile full word "посление", query "посление",
+        // and replace ALL 8 chars to "последние " (NEVER "летние" -> "послетние"!).
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(bsKey);
+        assertNotNull(spaceKey);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        editor.commitText("дорешиваю ", 1);
+        long t = 1000L;
+        for (String ch : new String[] {"п", "о", "с", "л", "е", "н", "и", "е"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        assertEquals("дорешиваю посление", editor.getFullText());
+
+        // Hold-Backspace erases "ление" leaving "дорешиваю пос" and resets controller composingWord
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, bsKey.centerX(), bsKey.centerY(), t + LONG_PRESS_MS + 50L));
+        editor.deleteSurroundingText(5, 0);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + LONG_PRESS_MS + 80L));
+        assertEquals("дорешиваю пос", editor.getFullText());
+        assertEquals("", controller.getComposingWord());
+        t += LONG_PRESS_MS + 200L;
+
+        // Now resume typing "ление" right after "пос"
+        engine.queriedInputs.clear();
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("последние", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"л", "е", "н", "и", "е"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        assertEquals("Controller must attach live editor prefix 'пос' onto composingWord",
+                "посление", controller.getComposingWord());
+        assertEquals("посление", ui.lastVerbatimTyped);
+        assertEquals("Engine must be queried with full word 'посление', never truncated 'ление'",
+                "посление", engine.queriedInputs.get(engine.queriedInputs.size() - 1));
+        assertEquals("Resumed word must not pass misaligned partial tapPoints",
+                0, engine.lastQueryPointCount);
+
+        // Space autocorrects full "посление" -> "последние " (NEVER "послетние "!)
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        assertEquals("дорешиваю последние ", editor.getFullText());
+
+        // Safety-net invariant: even if editor prefix somehow appeared externally before a partial
+        // composingWord ("ление" inside "посление"), Space MUST abort partial autocorrect ("летние")
+        // instead of mangling the word into "послетние "!
+        FakeTextEditor raceEditor = new FakeTextEditor();
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("летние", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        t += 200L;
+        for (String ch : new String[] {"л", "е", "н", "и", "е"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, raceEditor, ch, ch, t));
+            t += 50L;
+        }
+        // Simulate external desync: editor actually contains "посление" while composingWord="ление"
+        raceEditor.deleteSurroundingText(5, 0);
+        raceEditor.commitText("посление", 1);
+        int deletesBeforeRace = raceEditor.deleteCount;
+        assertFalse(controller.onTouchEvent(ruLayout, raceEditor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertTrue(controller.onTouchEvent(ruLayout, raceEditor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        assertEquals("Partial-suffix desync must NEVER produce 'послетние '",
+                "посление ", raceEditor.getFullText());
+        assertEquals(deletesBeforeRace, raceEditor.deleteCount);
+    }
+
+    @Test
+    public void testCandidateTileTapAlwaysReplacesFullMisspelledWordNeverAppendsWithSpace() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Case 1: Gboard spatial hit-bias mismatch — editor has "приват", composingWord has "привпт".
+        // Tapping candidate tile "привет" MUST delete full "приват" and produce "привет ", NEVER "приват привет "!
+        FakeTextEditor editor1 = new FakeTextEditor();
+        String[] tracked = new String[] {"п", "р", "и", "в", "п", "т"};
+        String[] committed = new String[] {"п", "р", "и", "в", "а", "т"};
+        long t = 1000L;
+        for (int i = 0; i < tracked.length; i++) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor1, tracked[i], committed[i], t));
+            t += 50L;
+        }
+        assertEquals("приват", editor1.getFullText());
+        assertEquals("привпт", controller.getComposingWord());
+        controller.onCandidateClicked(0, "привет", editor1);
+        assertEquals("Candidate tile tap must replace misspelled word, never append with space",
+                "привет ", editor1.getFullText());
+
+        // Case 2: composingWord cleared (e.g. after hold-Backspace/focus glitch, NOT next-word mode)
+        // while misspelled word "привкт" sits right before cursor -> tile tap replaces full "привкт"!
+        FakeTextEditor editor2 = new FakeTextEditor();
+        editor2.commitText("всем привкт", 1);
+        controller.onHeaderToolButtonTapped(); // clears composingWord and showingNextWordBar
+        assertEquals("", controller.getComposingWord());
+        controller.onCandidateClicked(0, "привет", editor2);
+        assertEquals("Tile tap with cleared composingWord must still delete full trailing word",
+                "всем привет ", editor2.getFullText());
+
+        // Case 3: Partial-prefix desync on editor ("посление" in editor, "ление" in composingWord) ->
+        // tapping "последние" tile deletes ALL 8 chars "посление", producing "последние "!
+        FakeTextEditor editor3 = new FakeTextEditor();
+        t += 200L;
+        for (String ch : new String[] {"л", "е", "н", "и", "е"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor3, ch, ch, t));
+            t += 50L;
+        }
+        editor3.deleteSurroundingText(5, 0);
+        editor3.commitText("дорешиваю посление", 1);
+        controller.onCandidateClicked(0, "последние", editor3);
+        assertEquals("Tile tap must delete full live word 'посление', never leave 'пос'",
+                "дорешиваю последние ", editor3.getFullText());
+
+        // Case 4: Explicit next-word bar after committed space ("Привет ") -> appends next word cleanly!
+        FakeTextEditor editor4 = new FakeTextEditor();
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("как", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        editor4.commitText("Привет", 1);
+        controller.onHeaderToolButtonTapped();
+        controller.onCandidateClicked(0, "Привет", editor4);
+        assertEquals("Привет ", editor4.getFullText());
+        controller.onCandidateClicked(0, "как", editor4);
+        assertEquals("Next-word bar tap must append cleanly without deleting previous word",
+                "Привет как ", editor4.getFullText());
+
+        // Case 5: Opening '-' / '\'' before misspelled word must be preserved on candidate tile tap!
+        FakeTextEditor editor5 = new FakeTextEditor();
+        editor5.commitText("сказал -привкт", 1);
+        controller.onHeaderToolButtonTapped();
+        controller.onCandidateClicked(0, "привет", editor5);
+        assertEquals("Tile tap must preserve opening '-' before replaced word",
+                "сказал -привет ", editor5.getFullText());
+
+        FakeTextEditor editor6 = new FakeTextEditor();
+        editor6.commitText("'helo", 1);
+        controller.onHeaderToolButtonTapped();
+        controller.onCandidateClicked(0, "hello", editor6);
+        assertEquals("Tile tap must preserve opening '\\'' before replaced word",
+                "'hello ", editor6.getFullText());
+    }
+
+    @Test
+    public void testHitBiasSpaceIpcLagRepeatedLetterBackspaceAndSyncBridgeNotification() {
+        FakeEngine engine = new FakeEngine("ru", "en");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo ruSpace = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo enSpace = findKeyByKind(
+                enLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo ruBs = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(ruSpace);
+        assertNotNull(enSpace);
+        assertNotNull(ruBs);
+
+        // 1. QA P0 #1a: Letter #1 hit-bias ("hi " -> tap 'h' but Gboard commits 'g' before async
+        //    worker runs) must NEVER corrupt composingWord to "gh" or lose Space autocorrect!
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        YandexT9InputController asyncController = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manual, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        asyncController.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+        FakeTextEditor hitBiasEditor = new FakeTextEditor();
+        hitBiasEditor.commitText("hi ", 1);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("hello", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+
+        long t = 1000L;
+        // Tap 'h' -> Gboard commits 'g' BEFORE manual.runAll() runs async worker!
+        assertFalse(tapLetterPassThrough(asyncController, enLayout, hitBiasEditor, "h", "g", t));
+        manual.runAll();
+        assertEquals("Letter #1 hit-bias must keep composingWord='h', never 'gh'",
+                "h", asyncController.getComposingWord());
+        assertEquals("Letter #1 hit-bias must keep tapPoints intact", 1, engine.lastQueryPointCount);
+        t += 50L;
+        for (String ch : new String[] {"e", "l", "l", "o"}) {
+            assertFalse(tapLetterPassThrough(asyncController, enLayout, hitBiasEditor, ch, ch, t));
+            manual.runAll();
+            t += 50L;
+        }
+        assertEquals("hi gello", hitBiasEditor.getFullText());
+        assertEquals("hello", asyncController.getComposingWord());
+
+        // 2. QA P0 #1b: Pass-through Space IPC lag ("привет" + Space pass-through + rapid 'к'
+        //    while host editor still reads "привет" without trailing space!) must NEVER glue "приветк"!
+        FakeTextEditor lagEditor = new FakeTextEditor();
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        for (String ch : new String[] {"п", "р", "и", "в", "е", "т"}) {
+            assertFalse(tapLetterPassThrough(asyncController, ruLayout, lagEditor, ch, ch, t));
+            t += 40L;
+        }
+        manual.runAll();
+        // Pass-through Space — intentionally DO NOT commit " " to lagEditor yet (simulating IPC lag)
+        assertFalse(asyncController.onTouchEvent(ruLayout, lagEditor, YandexT9InputController.ACTION_DOWN,
+                0, ruSpace.centerX(), ruSpace.centerY(), t));
+        assertFalse(asyncController.onTouchEvent(ruLayout, lagEditor, YandexT9InputController.ACTION_UP,
+                0, ruSpace.centerX(), ruSpace.centerY(), t + 25L));
+        t += 60L;
+        // Rapidly tap 'к' while lagEditor STILL reads "привет"
+        GboardKeyLayoutInspector.KeyInfo kK = findKeyByText(ruLayout, "к");
+        assertNotNull(kK);
+        assertFalse(asyncController.onTouchEvent(ruLayout, lagEditor, YandexT9InputController.ACTION_DOWN,
+                0, kK.centerX(), kK.centerY(), t));
+        assertFalse(asyncController.onTouchEvent(ruLayout, lagEditor, YandexT9InputController.ACTION_UP,
+                0, kK.centerX(), kK.centerY(), t + 25L));
+        manual.runAll();
+        assertEquals("Post-Space rapid tap during IPC lag must stay 'к', never 'приветк'",
+                "к", asyncController.getComposingWord());
+
+        // 3. QA P0 #1c: Repeated-letter Backspace resume ("рос" + 'с' before Gboard commits 'с',
+        //    then 'и') must reconcile full "росси" on tap #2!
+        FakeTextEditor repEditor = new FakeTextEditor();
+        YandexT9InputController syncController = newController(engine, neuro, settings, ui);
+        syncController.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+        repEditor.commitText("россия", 1);
+        // Simulate hold-Backspace leaving "рос"
+        assertFalse(syncController.onTouchEvent(ruLayout, repEditor, YandexT9InputController.ACTION_DOWN,
+                0, ruBs.centerX(), ruBs.centerY(), t));
+        assertFalse(syncController.onTouchEvent(ruLayout, repEditor, YandexT9InputController.ACTION_MOVE,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 50L));
+        repEditor.deleteSurroundingText(3, 0);
+        assertFalse(syncController.onTouchEvent(ruLayout, repEditor, YandexT9InputController.ACTION_UP,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 80L));
+        assertEquals("рос", repEditor.getFullText());
+        t += LONG_PRESS_MS + 150L;
+
+        // Tap 'с' (worker runs synchronously BEFORE editor.commitText("с", 1)!) then tap 'и'
+        assertFalse(tapLetterPassThrough(syncController, ruLayout, repEditor, "с", "с", t));
+        t += 50L;
+        assertFalse(tapLetterPassThrough(syncController, ruLayout, repEditor, "и", "и", t));
+        assertEquals("росси", repEditor.getFullText());
+        assertEquals("Repeated-letter Backspace resume must reconcile 'росси' on tap #2",
+                "росси", syncController.getComposingWord());
+
+        // 4. QA P1 #4: Synchronous UI-thread notification MUST fire BEFORE onTouchEvent returns
+        //    false to Gboard on letter and Backspace ACTION_UP (preventing VSYNC race)!
+        ui.composingUiNotifications.clear();
+        FakeTextEditor vsyncEditor = new FakeTextEditor();
+        asyncController.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+        ui.composingUiNotifications.clear();
+        assertFalse(tapLetterPassThrough(asyncController, ruLayout, vsyncEditor, "к", "к", t + 100L));
+        assertFalse(tapLetterPassThrough(asyncController, ruLayout, vsyncEditor, "е", "е", t + 150L));
+        assertFalse(tapLetterPassThrough(asyncController, ruLayout, vsyncEditor, "к", "к", t + 200L));
+        // Even BEFORE manual.runAll() (async worker hasn't run yet!), UI thread already received
+        // synchronous composing updates "к", "ке", "кек"!
+        assertEquals(Arrays.asList("к", "ке", "кек"), ui.composingUiNotifications);
+        // Composing Backspace also notifies synchronously BEFORE returning false!
+        assertFalse(asyncController.onTouchEvent(ruLayout, vsyncEditor, YandexT9InputController.ACTION_DOWN,
+                0, ruBs.centerX(), ruBs.centerY(), t + 250L));
+        assertFalse(asyncController.onTouchEvent(ruLayout, vsyncEditor, YandexT9InputController.ACTION_UP,
+                0, ruBs.centerX(), ruBs.centerY(), t + 280L));
+        assertEquals(Arrays.asList("к", "ке", "кек", "ке"), ui.composingUiNotifications);
+    }
+
+    @Test
+    public void testExecuteWordQueryDropsMidFlightStaleComposingSeqWithoutMutatingState() {
+        YandexT9Diagnostics.resetForTests();
+        final FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        final ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        final GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo ruBs = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(ruBs);
+
+        final YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manual, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Case A: Mid-flight composingSeq advance during shouldReverifyOnNextTap resolution
+        //         must drop stale q1 WITHOUT setting reverifyPrefixOnNextTap or wiping tapPoints!
+        final FakeTextEditor editorA = new FakeTextEditor();
+        editorA.commitText("дед", 1);
+        long t = 1000L;
+        // Hold-Backspace leaving 1-char "д" (arms mayHaveUntrackedEditorPrefix = true)
+        assertFalse(controller.onTouchEvent(ruLayout, editorA, YandexT9InputController.ACTION_DOWN,
+                0, ruBs.centerX(), ruBs.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editorA, YandexT9InputController.ACTION_MOVE,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 50L));
+        editorA.deleteSurroundingText(2, 0);
+        assertFalse(controller.onTouchEvent(ruLayout, editorA, YandexT9InputController.ACTION_UP,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 80L));
+        assertEquals("д", editorA.getFullText());
+        t += LONG_PRESS_MS + 150L;
+
+        final long tap2TimeA = t + 40L;
+        final Runnable[] hookA = new Runnable[1];
+        YandexT9InputController.TextEditorPort interceptingEditorA =
+                new YandexT9InputController.TextEditorPort() {
+                    @Override
+                    public CharSequence getTextBeforeCursor(int n) {
+                        CharSequence snapshot = editorA.getTextBeforeCursor(n);
+                        Runnable action = hookA[0];
+                        if (action != null) {
+                            hookA[0] = null;
+                            action.run();
+                        }
+                        return snapshot;
+                    }
+
+                    @Override
+                    public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                        return editorA.setComposingText(text, newCursorPosition);
+                    }
+
+                    @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition) {
+                        return editorA.commitText(text, newCursorPosition);
+                    }
+
+                    @Override
+                    public boolean finishComposingText() {
+                        return editorA.finishComposingText();
+                    }
+
+                    @Override
+                    public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                        return editorA.deleteSurroundingText(beforeLength, afterLength);
+                    }
+
+                    @Override
+                    public void beginBatchEdit() {
+                        editorA.beginBatchEdit();
+                    }
+
+                    @Override
+                    public void endBatchEdit() {
+                        editorA.endBatchEdit();
+                    }
+                };
+
+        // Tap 'е' (q1, composingSeq=1) before Gboard commits 'е' so editor reads "д"
+        // (would trigger shouldReverifyOnNextTap=true on q1 if q1 were not dropped!).
+        GboardKeyLayoutInspector.KeyInfo kE = findKeyByText(ruLayout, "е");
+        GboardKeyLayoutInspector.KeyInfo kD = findKeyByText(ruLayout, "д");
+        GboardKeyLayoutInspector.KeyInfo kA = findKeyByText(ruLayout, "а");
+        assertNotNull(kE);
+        assertNotNull(kD);
+        assertNotNull(kA);
+        assertFalse(controller.onTouchEvent(ruLayout, interceptingEditorA,
+                YandexT9InputController.ACTION_DOWN, 0, kE.centerX(), kE.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, interceptingEditorA,
+                YandexT9InputController.ACTION_UP, 0, kE.centerX(), kE.centerY(), t + 20L));
+
+        // While q1 is inside getTextBeforeCursor, advance composingSeq (1 -> 2) on UI thread!
+        hookA[0] = new Runnable() {
+            @Override
+            public void run() {
+                editorA.commitText("е", 1);
+                assertFalse(controller.onTouchEvent(ruLayout, editorA,
+                        YandexT9InputController.ACTION_DOWN, 0, kD.centerX(), kD.centerY(), tap2TimeA));
+                assertFalse(controller.onTouchEvent(ruLayout, editorA,
+                        YandexT9InputController.ACTION_UP, 0, kD.centerX(), kD.centerY(), tap2TimeA + 20L));
+                editorA.commitText("д", 1);
+            }
+        };
+        editorA.textBeforeCursorCalls = 0;
+        engine.queriedInputs.clear();
+        manual.runAll();
+
+        assertEquals("Stale q1 must drop without running JNI; only q2 ('ед') may query engine",
+                Collections.singletonList("ед"), engine.queriedInputs);
+        assertEquals("Stale q1 must NOT wipe composingTapPoints for q2",
+                2, engine.lastQueryPointCount);
+        assertEquals("ед", controller.getComposingWord());
+        assertTrue("Stale mid-flight q1 must be recorded as an async drop",
+                YandexT9Diagnostics.formatSummary().contains("asyncDrops=1"));
+
+        // Tap #3 ('а'): proves stale q1 did NOT corrupt reverifyPrefixOnNextTap=true!
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editorA, "а", "а", tap2TimeA + 80L));
+        manual.runAll();
+        assertEquals("reverifyPrefixOnNextTap must stay false (0 extra Binder IPC on tap #3)",
+                1, editorA.textBeforeCursorCalls);
+        assertEquals("composingTapPoints must remain intact through tap #3",
+                3, engine.lastQueryPointCount);
+        assertEquals("еда", controller.getComposingWord());
+
+        // Case B: Mid-flight composingSeq advance during reconciledFullWord (isSecondTapPrefixReverify)
+        //         must drop stale q2 WITHOUT mutating newer composingWord ("росия")!
+        final FakeTextEditor editorB = new FakeTextEditor();
+        editorB.commitText("россия", 1);
+        t += 500L;
+        assertFalse(controller.onTouchEvent(ruLayout, editorB, YandexT9InputController.ACTION_DOWN,
+                0, ruBs.centerX(), ruBs.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editorB, YandexT9InputController.ACTION_MOVE,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 50L));
+        editorB.deleteSurroundingText(3, 0);
+        assertFalse(controller.onTouchEvent(ruLayout, editorB, YandexT9InputController.ACTION_UP,
+                0, ruBs.centerX(), ruBs.centerY(), t + LONG_PRESS_MS + 80L));
+        assertEquals("рос", editorB.getFullText());
+        t += LONG_PRESS_MS + 150L;
+
+        // Tap 'с' (q1 runs before editor commits 'с', arming reverifyPrefixOnNextTap=true)
+        GboardKeyLayoutInspector.KeyInfo kS = findKeyByText(ruLayout, "с");
+        GboardKeyLayoutInspector.KeyInfo kI = findKeyByText(ruLayout, "и");
+        GboardKeyLayoutInspector.KeyInfo kYa = findKeyByText(ruLayout, "я");
+        assertNotNull(kS);
+        assertNotNull(kI);
+        assertNotNull(kYa);
+        assertFalse(controller.onTouchEvent(ruLayout, editorB, YandexT9InputController.ACTION_DOWN,
+                0, kS.centerX(), kS.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editorB, YandexT9InputController.ACTION_UP,
+                0, kS.centerX(), kS.centerY(), t + 20L));
+        manual.runAll();
+        editorB.commitText("с", 1);
+        assertEquals("росс", editorB.getFullText());
+        assertEquals("рос", controller.getComposingWord());
+        t += 60L;
+
+        final long tap3TimeB = t + 40L;
+        final Runnable[] hookB = new Runnable[1];
+        YandexT9InputController.TextEditorPort interceptingEditorB =
+                new YandexT9InputController.TextEditorPort() {
+                    @Override
+                    public CharSequence getTextBeforeCursor(int n) {
+                        CharSequence snapshot = editorB.getTextBeforeCursor(n);
+                        Runnable action = hookB[0];
+                        if (action != null) {
+                            hookB[0] = null;
+                            action.run();
+                        }
+                        return snapshot;
+                    }
+
+                    @Override
+                    public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                        return editorB.setComposingText(text, newCursorPosition);
+                    }
+
+                    @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition) {
+                        return editorB.commitText(text, newCursorPosition);
+                    }
+
+                    @Override
+                    public boolean finishComposingText() {
+                        return editorB.finishComposingText();
+                    }
+
+                    @Override
+                    public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                        return editorB.deleteSurroundingText(beforeLength, afterLength);
+                    }
+
+                    @Override
+                    public void beginBatchEdit() {
+                        editorB.beginBatchEdit();
+                    }
+
+                    @Override
+                    public void endBatchEdit() {
+                        editorB.endBatchEdit();
+                    }
+                };
+
+        // Tap 'и' (q2 with isSecondTapPrefixReverify=true, typed="роси"); while q2 reads "росс"
+        // (reconciledFullWord="росси"), UI thread advances composingSeq by tapping 'я' ("росия")!
+        assertFalse(controller.onTouchEvent(ruLayout, interceptingEditorB,
+                YandexT9InputController.ACTION_DOWN, 0, kI.centerX(), kI.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, interceptingEditorB,
+                YandexT9InputController.ACTION_UP, 0, kI.centerX(), kI.centerY(), t + 20L));
+        hookB[0] = new Runnable() {
+            @Override
+            public void run() {
+                editorB.commitText("и", 1);
+                assertFalse(controller.onTouchEvent(ruLayout, editorB,
+                        YandexT9InputController.ACTION_DOWN, 0, kYa.centerX(), kYa.centerY(), tap3TimeB));
+                assertFalse(controller.onTouchEvent(ruLayout, editorB,
+                        YandexT9InputController.ACTION_UP, 0, kYa.centerX(), kYa.centerY(), tap3TimeB + 20L));
+                editorB.commitText("я", 1);
+            }
+        };
+        engine.queriedInputs.clear();
+        manual.runAll();
+
+        assertEquals("Stale q2 must NOT query 'росси' once tap 'я' advanced composingSeq",
+                Collections.singletonList("росия"), engine.queriedInputs);
+        assertEquals("Stale q2 must NOT clobber newer composingWord 'росия'",
+                "росия", controller.getComposingWord());
+        assertTrue("Second stale mid-flight query must also increment asyncDrops",
+                YandexT9Diagnostics.formatSummary().contains("asyncDrops=2"));
+    }
+
     // ---- Test Helpers ----
 
     private static List<Integer> codePointsOf(String text) {
@@ -2221,6 +2975,9 @@ public final class YandexT9InputStateMachineTest {
         int batchEditCount;
         int activeBatchDepth;
         int textBeforeCursorCalls;
+        int deleteCount;
+        int finishComposingCount;
+        final List<String> committedTexts = new ArrayList<>();
 
         synchronized String getFullText() {
             return committed.toString() + composing;
@@ -2247,13 +3004,16 @@ public final class YandexT9InputStateMachineTest {
         public synchronized boolean commitText(CharSequence text, int newCursorPosition) {
             composing = "";
             if (text != null) {
-                committed.append(text);
+                String str = text.toString();
+                committed.append(str);
+                committedTexts.add(str);
             }
             return true;
         }
 
         @Override
         public synchronized boolean finishComposingText() {
+            finishComposingCount++;
             committed.append(composing);
             composing = "";
             return true;
@@ -2261,6 +3021,7 @@ public final class YandexT9InputStateMachineTest {
 
         @Override
         public synchronized boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            deleteCount++;
             finishComposingText();
             int toDelete = Math.min(beforeLength, committed.length());
             committed.delete(committed.length() - toDelete, committed.length());
@@ -2538,6 +3299,7 @@ public final class YandexT9InputStateMachineTest {
         String lastNeuroOriginal;
         String lastNeuroCorrected;
         String nativeCenterCandidateText;
+        final List<String> composingUiNotifications = new ArrayList<>();
         List<YandexT9ProtoModels.SuggestionItem> lastSuggestions = Collections.emptyList();
 
         @Override
@@ -2586,6 +3348,11 @@ public final class YandexT9InputStateMachineTest {
         @Override
         public synchronized String getNativeCenterCandidateText() {
             return nativeCenterCandidateText;
+        }
+
+        @Override
+        public synchronized void onComposingWordUpdatedOnUiThread(String composingWord) {
+            composingUiNotifications.add(composingWord);
         }
 
         @Override
