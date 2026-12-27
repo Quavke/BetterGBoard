@@ -1,6 +1,6 @@
 {
   "upstream_tag": "v5.2.0",
-  "overlay_revision": 1,
-  "overlay_sha": "5c602bd396da4ec215fdb4f45a6f8fda2c6a6b7ae8902c1f00e4494fa33a35a7",
-  "published_version": "5.2.0.1"
+  "overlay_revision": 2,
+  "overlay_sha": "b6975e897cb959e9e9f8ef2d636d71addf66ab29e28a2e3d489b40674f363dbd",
+  "published_version": "5.2.0.2"
 }
