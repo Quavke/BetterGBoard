@@ -9,6 +9,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.InputMethodSubtype;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -191,8 +192,15 @@ public final class GboardKeyLayoutInspector {
         public final int keysHash;
         public final List<KeyInfo> keys;
         public final List<YandexT9ProtoModels.KeyRect> protoKeyRects;
+        // Stored outside pure-Java equality/hash so JVM tests remain unchanged.
+        final LayoutAnchors anchors;
 
         public LayoutSnapshot(int width, int height, String locale, List<KeyInfo> keys) {
+            this(width, height, locale, keys, null, null);
+        }
+
+        LayoutSnapshot(int width, int height, String locale, List<KeyInfo> keys,
+                View rootView, AnchorCapture anchorCapture) {
             this.width = Math.max(0, width);
             this.height = Math.max(0, height);
             this.locale = (locale == null || locale.isEmpty()) ? "en" : locale;
@@ -234,6 +242,9 @@ public final class GboardKeyLayoutInspector {
             this.protoKeyRects = Collections.unmodifiableList(rects);
             this.keysHash = hash;
             this.layoutId = this.locale + "_" + this.width + "x" + this.height + "_" + letters;
+            this.anchors = (anchorCapture != null && rootView != null)
+                    ? anchorCapture.toAnchors(rootView, this.shifted)
+                    : null;
         }
 
         public boolean isAlphabeticKeyboard() {
@@ -323,8 +334,9 @@ public final class GboardKeyLayoutInspector {
         List<KeyInfo> keys = new ArrayList<>(48);
         List<Integer> letterCodePoints = new ArrayList<>(40);
         InspectStats stats = new InspectStats();
+        AnchorCapture anchorCapture = new AnchorCapture();
         collectSoftKeyViews(root, rootLocation[0], rootLocation[1], rootScaleX, rootScaleY,
-                rootWidth, rootHeight, 0, keys, letterCodePoints, stats);
+                rootWidth, rootHeight, 0, keys, letterCodePoints, stats, anchorCapture);
 
         String subtypeLocale = readCurrentSubtypeLocale(context);
         String spacebarLabel = findSpacebarLabel(keys);
@@ -332,7 +344,7 @@ public final class GboardKeyLayoutInspector {
 
         LayoutSnapshot snapshot = keys.isEmpty()
                 ? null
-                : new LayoutSnapshot(rootWidth, rootHeight, detectedLocale, keys);
+                : new LayoutSnapshot(rootWidth, rootHeight, detectedLocale, keys, root, anchorCapture);
 
         YandexT9Diagnostics.recordLayoutInspection(
                 softKeyboardView.getClass().getSimpleName(),
@@ -345,6 +357,123 @@ public final class GboardKeyLayoutInspector {
                 detectedLocale);
 
         return snapshot;
+    }
+
+    /**
+     * Fast ({@code < 0.05ms}) anchor validation of a cached {@link LayoutSnapshot} with zero
+     * recursive view-tree walks and zero reflection. Returns {@code false} whenever the root view
+     * resized/detached or either anchor key (first letter key + spacebar) changed visibility,
+     * bounds, label text, or shifted case.
+     */
+    public static boolean isSnapshotStillValid(LayoutSnapshot cached, View softKeyboardView) {
+        if (cached == null || softKeyboardView == null || cached.anchors == null) {
+            return false;
+        }
+        LayoutAnchors anchors = cached.anchors;
+        try {
+            if (anchors.rootView == null || anchors.rootView.get() != softKeyboardView) {
+                return false;
+            }
+            if (!softKeyboardView.isAttachedToWindow()
+                    || softKeyboardView.getVisibility() != View.VISIBLE) {
+                return false;
+            }
+            if (softKeyboardView.getWidth() != cached.width
+                    || softKeyboardView.getHeight() != cached.height) {
+                return false;
+            }
+            if (anchors.observedShifted != cached.shifted) {
+                return false;
+            }
+
+            View letterView = anchors.firstLetterKeyView != null
+                    ? anchors.firstLetterKeyView.get() : null;
+            TextView letterTv = anchors.firstLetterTextView != null
+                    ? anchors.firstLetterTextView.get() : null;
+            if (letterView == null
+                    || !letterView.isAttachedToWindow()
+                    || letterView.getVisibility() != View.VISIBLE
+                    || letterView.getWidth() != anchors.firstLetterWidth
+                    || letterView.getHeight() != anchors.firstLetterHeight) {
+                return false;
+            }
+            if (letterTv == null
+                    || !letterTv.isAttachedToWindow()
+                    || letterTv.getVisibility() != View.VISIBLE) {
+                return false;
+            }
+            CharSequence liveLetterSeq = letterTv.getText();
+            String liveLetter = liveLetterSeq != null ? liveLetterSeq.toString().trim() : "";
+
+            String liveSpaceText = "";
+            String liveSpaceDesc = "";
+            if (anchors.hasSpacebarAnchor) {
+                View spaceView = anchors.spacebarView != null ? anchors.spacebarView.get() : null;
+                if (spaceView == null
+                        || !spaceView.isAttachedToWindow()
+                        || spaceView.getVisibility() != View.VISIBLE
+                        || spaceView.getWidth() != anchors.spacebarWidth
+                        || spaceView.getHeight() != anchors.spacebarHeight) {
+                    return false;
+                }
+                if (anchors.hasSpacebarTextView) {
+                    TextView spaceTv = anchors.spacebarTextView != null
+                            ? anchors.spacebarTextView.get() : null;
+                    if (spaceTv == null
+                            || !spaceTv.isAttachedToWindow()
+                            || spaceTv.getVisibility() != View.VISIBLE) {
+                        return false;
+                    }
+                    CharSequence liveSpaceSeq = spaceTv.getText();
+                    liveSpaceText = liveSpaceSeq != null ? liveSpaceSeq.toString().trim() : "";
+                }
+                CharSequence liveSpaceDescSeq = spaceView.getContentDescription();
+                liveSpaceDesc = liveSpaceDescSeq != null
+                        ? liveSpaceDescSeq.toString().trim() : "";
+            }
+
+            return matchesAnchorLabels(
+                    anchors.firstLetterText,
+                    liveLetter,
+                    anchors.hasSpacebarAnchor,
+                    anchors.hasSpacebarTextView,
+                    anchors.spacebarText,
+                    liveSpaceText,
+                    anchors.spacebarContentDesc,
+                    liveSpaceDesc);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static boolean matchesAnchorLabels(
+            String cachedFirstLetter,
+            String liveFirstLetter,
+            boolean hasSpacebarAnchor,
+            boolean hasSpacebarTextView,
+            String cachedSpacebarText,
+            String liveSpacebarText,
+            String cachedSpacebarDesc,
+            String liveSpacebarDesc) {
+        if (cachedFirstLetter == null || cachedFirstLetter.isEmpty()
+                || !cachedFirstLetter.equals(liveFirstLetter)) {
+            return false;
+        }
+        if (hasSpacebarAnchor) {
+            if (hasSpacebarTextView) {
+                String expectedSpace = cachedSpacebarText != null ? cachedSpacebarText : "";
+                String actualSpace = liveSpacebarText != null ? liveSpacebarText : "";
+                if (!expectedSpace.equals(actualSpace)) {
+                    return false;
+                }
+            }
+            String expectedDesc = cachedSpacebarDesc != null ? cachedSpacebarDesc : "";
+            String actualDesc = liveSpacebarDesc != null ? liveSpacebarDesc : "";
+            if (!expectedDesc.equals(actualDesc)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -610,7 +739,8 @@ public final class GboardKeyLayoutInspector {
 
     private static void collectSoftKeyViews(View current, int rootX, int rootY,
             float rootScaleX, float rootScaleY, int rootWidth, int rootHeight, int depth,
-            List<KeyInfo> outKeys, List<Integer> outLetterCodePoints, InspectStats stats) {
+            List<KeyInfo> outKeys, List<Integer> outLetterCodePoints, InspectStats stats,
+            AnchorCapture anchorCapture) {
         if (current == null || depth > MAX_VIEW_TREE_DEPTH
                 || current.getVisibility() != View.VISIBLE
                 || current.getWidth() <= 0 || current.getHeight() <= 0) {
@@ -620,7 +750,8 @@ public final class GboardKeyLayoutInspector {
         if (isSoftKeyView(current)) {
             stats.softKeyCount++;
             KeyInfo info = inspectSoftKeyView(
-                    current, rootX, rootY, rootScaleX, rootScaleY, rootWidth, rootHeight, stats);
+                    current, rootX, rootY, rootScaleX, rootScaleY, rootWidth, rootHeight,
+                    stats, anchorCapture);
             if (info != null) {
                 outKeys.add(info);
                 if (info.kind == KeyKind.LETTER && info.charCode > 0) {
@@ -635,7 +766,8 @@ public final class GboardKeyLayoutInspector {
             int childCount = group.getChildCount();
             for (int i = 0; i < childCount; i++) {
                 collectSoftKeyViews(group.getChildAt(i), rootX, rootY, rootScaleX, rootScaleY,
-                        rootWidth, rootHeight, depth + 1, outKeys, outLetterCodePoints, stats);
+                        rootWidth, rootHeight, depth + 1, outKeys, outLetterCodePoints,
+                        stats, anchorCapture);
             }
         }
     }
@@ -667,7 +799,8 @@ public final class GboardKeyLayoutInspector {
     }
 
     private static KeyInfo inspectSoftKeyView(View keyView, int rootX, int rootY,
-            float rootScaleX, float rootScaleY, int rootWidth, int rootHeight, InspectStats stats) {
+            float rootScaleX, float rootScaleY, int rootWidth, int rootHeight,
+            InspectStats stats, AnchorCapture anchorCapture) {
         int[] loc = new int[2];
         keyView.getLocationInWindow(loc);
         int x = normalizeWindowDelta(loc[0] - rootX, rootScaleX);
@@ -718,6 +851,15 @@ public final class GboardKeyLayoutInspector {
             int lowerCp = Character.toLowerCase(rawCp);
             boolean isUpper = Character.isUpperCase(rawCp);
             int[] moreKeys = extractSecondaryChars(tvLabels, tvPrimary, defInfo, lowerCp);
+            if (anchorCapture != null && anchorCapture.firstLetterKeyView == null
+                    && tvPrimary != null && tvPrimary.view != null
+                    && isSingleLetter(tvPrimaryText)) {
+                anchorCapture.firstLetterKeyView = keyView;
+                anchorCapture.firstLetterTextView = tvPrimary.view;
+                anchorCapture.firstLetterText = tvPrimary.text;
+                anchorCapture.firstLetterWidth = w;
+                anchorCapture.firstLetterHeight = h;
+            }
             return new KeyInfo(x, y, w, h, KeyKind.LETTER, letterText, lowerCp, moreKeys, isUpper);
         }
 
@@ -732,6 +874,14 @@ public final class GboardKeyLayoutInspector {
         if (kind == KeyKind.SPACE && primaryText.isEmpty() && !contentDescRaw.isEmpty()
                 && inferLocaleFromSpacebarLabel(contentDescRaw) != null) {
             primaryText = contentDescRaw;
+        }
+        if (kind == KeyKind.SPACE && anchorCapture != null && anchorCapture.spacebarView == null) {
+            anchorCapture.spacebarView = keyView;
+            anchorCapture.spacebarTextView = tvPrimary != null ? tvPrimary.view : null;
+            anchorCapture.spacebarText = tvPrimary != null ? tvPrimary.text : "";
+            anchorCapture.spacebarContentDesc = contentDescRaw;
+            anchorCapture.spacebarWidth = w;
+            anchorCapture.spacebarHeight = h;
         }
         return new KeyInfo(x, y, w, h, kind, primaryText, 0, null, false);
     }
@@ -777,7 +927,7 @@ public final class GboardKeyLayoutInspector {
             if (seq != null) {
                 String trimmed = seq.toString().trim();
                 if (!trimmed.isEmpty()) {
-                    out.add(new LabelCandidate(trimmed, textView.getTextSize()));
+                    out.add(new LabelCandidate(trimmed, textView.getTextSize(), textView));
                 }
             }
             return;
@@ -1571,10 +1721,98 @@ public final class GboardKeyLayoutInspector {
     private static final class LabelCandidate {
         final String text;
         final float textSizePx;
+        final TextView view;
 
-        LabelCandidate(String text, float textSizePx) {
+        LabelCandidate(String text, float textSizePx, TextView view) {
             this.text = text;
             this.textSizePx = textSizePx;
+            this.view = view;
+        }
+    }
+
+    private static final class AnchorCapture {
+        View firstLetterKeyView;
+        TextView firstLetterTextView;
+        String firstLetterText = "";
+        int firstLetterWidth;
+        int firstLetterHeight;
+
+        View spacebarView;
+        TextView spacebarTextView;
+        String spacebarText = "";
+        String spacebarContentDesc = "";
+        int spacebarWidth;
+        int spacebarHeight;
+
+        LayoutAnchors toAnchors(View rootView, boolean observedShifted) {
+            if (rootView == null || firstLetterKeyView == null || firstLetterTextView == null
+                    || firstLetterText == null || firstLetterText.isEmpty()) {
+                return null;
+            }
+            return new LayoutAnchors(
+                    rootView,
+                    firstLetterKeyView,
+                    firstLetterTextView,
+                    firstLetterText,
+                    firstLetterWidth,
+                    firstLetterHeight,
+                    spacebarView,
+                    spacebarTextView,
+                    spacebarText,
+                    spacebarContentDesc,
+                    spacebarWidth,
+                    spacebarHeight,
+                    observedShifted);
+        }
+    }
+
+    static final class LayoutAnchors {
+        final WeakReference<View> rootView;
+        final WeakReference<View> firstLetterKeyView;
+        final WeakReference<TextView> firstLetterTextView;
+        final String firstLetterText;
+        final int firstLetterWidth;
+        final int firstLetterHeight;
+        final boolean hasSpacebarAnchor;
+        final boolean hasSpacebarTextView;
+        final WeakReference<View> spacebarView;
+        final WeakReference<TextView> spacebarTextView;
+        final String spacebarText;
+        final String spacebarContentDesc;
+        final int spacebarWidth;
+        final int spacebarHeight;
+        final boolean observedShifted;
+
+        LayoutAnchors(
+                View rootView,
+                View firstLetterKeyView,
+                TextView firstLetterTextView,
+                String firstLetterText,
+                int firstLetterWidth,
+                int firstLetterHeight,
+                View spacebarView,
+                TextView spacebarTextView,
+                String spacebarText,
+                String spacebarContentDesc,
+                int spacebarWidth,
+                int spacebarHeight,
+                boolean observedShifted) {
+            this.rootView = new WeakReference<>(rootView);
+            this.firstLetterKeyView = new WeakReference<>(firstLetterKeyView);
+            this.firstLetterTextView = new WeakReference<>(firstLetterTextView);
+            this.firstLetterText = firstLetterText != null ? firstLetterText : "";
+            this.firstLetterWidth = firstLetterWidth;
+            this.firstLetterHeight = firstLetterHeight;
+            this.hasSpacebarAnchor = spacebarView != null;
+            this.hasSpacebarTextView = spacebarTextView != null;
+            this.spacebarView = spacebarView != null ? new WeakReference<>(spacebarView) : null;
+            this.spacebarTextView = spacebarTextView != null
+                    ? new WeakReference<>(spacebarTextView) : null;
+            this.spacebarText = spacebarText != null ? spacebarText : "";
+            this.spacebarContentDesc = spacebarContentDesc != null ? spacebarContentDesc : "";
+            this.spacebarWidth = spacebarWidth;
+            this.spacebarHeight = spacebarHeight;
+            this.observedShifted = observedShifted;
         }
     }
 }

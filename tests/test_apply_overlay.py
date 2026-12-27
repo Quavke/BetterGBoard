@@ -292,6 +292,7 @@ class ApplyOverlaySyntheticTest(unittest.TestCase):
                 "calculator_selection": "method",
                 "clipboard_select_all_touch": "method",
                 "editing_ap_onfinishinputview": "method",
+                "swipe_dismiss_header_dispatch": "method",
             },
             "anchor_families": ["dedicated_bytecode"],
             "features": [
@@ -445,6 +446,21 @@ class ApplyOverlaySyntheticTest(unittest.TestCase):
                 '"Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;'
                 '->onInputViewStarted(Ljava/lang/Object;Landroid/view/View;Landroid/view/inputmethod/EditorInfo;Z)V")',
                 abi_text,
+            )
+            self.assertIn(
+                'YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH('
+                '"Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;'
+                '->interceptHeaderTouch(Landroid/view/View;Landroid/view/MotionEvent;)Z")',
+                abi_text,
+            )
+            yandex_synth = next(f for f in catalog["features"] if f["feature_id"] == "yandex_t9")
+            self.assertIn(
+                "swipe_dismiss_header_dispatch",
+                yandex_synth["contributions"][0]["required_bindings"],
+            )
+            self.assertIn(
+                "YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH",
+                yandex_synth["contributions"][0]["runtime_calls"],
             )
 
             contract_test_src = (
@@ -619,6 +635,8 @@ class ApplyOverlayRealUpstreamTest(unittest.TestCase):
             self.assertEqual(contrib["phase"], "dedicated")
             self.assertEqual(contrib["order"], 1950)
             self.assertTrue(set(contrib["required_bindings"]).issubset(authoritative_keys))
+            self.assertIn("swipe_dismiss_header_dispatch", contrib["required_bindings"])
+            self.assertIn("YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH", contrib["runtime_calls"])
             self.assertEqual(
                 contrib["runtime_calls"],
                 sorted(name for name, _ in apply_overlay.RUNTIME_CALL_ENTRIES),

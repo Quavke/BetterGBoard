@@ -48,6 +48,7 @@ class GboardYandexT9PatchContractTest {
             "GboardVersionBindings.editingApOnfinishinputview",
             "GboardVersionBindings.calculatorHidden",
             "GboardVersionBindings.clipboardSelectAllTouch",
+            "GboardVersionBindings.swipeDismissHeaderDispatch",
         ).forEach { bindingReference ->
             assertTrue(
                 "Expected $bindingReference in GboardYandexT9LifecyclePatch.kt",
@@ -87,6 +88,8 @@ class GboardYandexT9PatchContractTest {
             RuntimeCallId.YANDEX_T9_RUNTIME_ON_FINISH_INPUT_VIEW to "()V",
             RuntimeCallId.YANDEX_T9_RUNTIME_ON_INPUT_WINDOW_HIDDEN to "()V",
             RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_SOFT_KEYBOARD_TOUCH to
+                "(Landroid/view/View;Landroid/view/MotionEvent;)Z",
+            RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH to
                 "(Landroid/view/View;Landroid/view/MotionEvent;)Z",
         )
 

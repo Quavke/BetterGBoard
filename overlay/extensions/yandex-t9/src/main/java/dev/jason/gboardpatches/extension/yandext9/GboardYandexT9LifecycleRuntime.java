@@ -25,12 +25,15 @@ import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngin
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9Engine;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 import dev.jason.gboardpatches.extension.yandext9.input.YandexT9InputController;
+import dev.jason.gboardpatches.extension.yandext9.settings.YandexT9Settings;
 import dev.jason.gboardpatches.extension.yandext9.settings.YandexT9SetupActivity;
+import dev.jason.gboardpatches.extension.yandext9.ui.GboardNativeCandidateBridge;
 import dev.jason.gboardpatches.extension.yandext9.ui.YandexT9CandidateBarView;
 
 /**
- * Patched-APK static ABI bridge connecting Gboard's {@link InputMethodService} lifecycle and
- * {@code SoftKeyboardView.dispatchTouchEvent} hooks to {@link YandexT9InputController}.
+ * Patched-APK static ABI bridge connecting Gboard's {@link InputMethodService} lifecycle,
+ * {@code SoftKeyboardView.dispatchTouchEvent}, and {@code KeyboardViewHolder.dispatchTouchEvent}
+ * hooks to {@link YandexT9InputController} and {@link GboardNativeCandidateBridge}.
  *
  * <p>Every entry point is wrapped in {@code try/catch (Throwable)} and fails closed so no error
  * can ever propagate into Gboard.
@@ -54,7 +57,36 @@ public final class GboardYandexT9LifecycleRuntime {
     private static WeakReference<EditorInfo> activeEditorInfo = new WeakReference<>(null);
     private static WeakReference<YandexT9CandidateBarView.Handle> activeBarHandle =
             new WeakReference<>(null);
+    private static volatile WeakReference<View> cachedBodySoftKeyboardRef =
+            new WeakReference<>(null);
+    private static volatile WeakReference<View> cachedHeaderSoftKeyboardRef =
+            new WeakReference<>(null);
     private static YandexT9InputController controller;
+
+    private static final GboardNativeCandidateBridge.CardTapCallback HEADER_TAP_CALLBACK =
+            new GboardNativeCandidateBridge.CardTapCallback() {
+                @Override
+                public void onCandidateClicked(int index, String text) {
+                    YandexT9InputController ctrl;
+                    synchronized (LOCK) {
+                        ctrl = controller;
+                    }
+                    if (ctrl != null) {
+                        ctrl.onCandidateClicked(index, text, currentEditorPort());
+                    }
+                }
+
+                @Override
+                public void onHeaderToolButtonTapped() {
+                    YandexT9InputController ctrl;
+                    synchronized (LOCK) {
+                        ctrl = controller;
+                    }
+                    if (ctrl != null) {
+                        ctrl.onHeaderToolButtonTapped();
+                    }
+                }
+            };
 
     private GboardYandexT9LifecycleRuntime() {
     }
@@ -76,6 +108,8 @@ public final class GboardYandexT9LifecycleRuntime {
                 return;
             }
             InputMethodService ims = (InputMethodService) service;
+            YandexT9Settings.refreshCache(ims);
+
             YandexT9InputController.EditorFieldInfo fieldInfo =
                     YandexT9InputController.EditorFieldInfo.from(editorInfo);
             boolean eligible = fieldInfo != null && fieldInfo.isEligibleForT9();
@@ -86,12 +120,15 @@ public final class GboardYandexT9LifecycleRuntime {
                     eligible,
                     inputViewAttached);
 
-            uiRenderGeneration.incrementAndGet();
+            long clearGen = uiRenderGeneration.incrementAndGet();
             long lifecycleGen = sessionLifecycleGeneration.incrementAndGet();
             YandexT9CandidateBarView.invalidateThemeCache();
+            cachedBodySoftKeyboardRef = new WeakReference<>(null);
+            cachedHeaderSoftKeyboardRef = new WeakReference<>(null);
 
             YandexT9InputController activeController;
             View previousInputView = null;
+            View currentInputView;
             synchronized (LOCK) {
                 activeService = new WeakReference<>(ims);
                 activeEditorInfo = new WeakReference<>(editorInfo);
@@ -102,16 +139,25 @@ public final class GboardYandexT9LifecycleRuntime {
                     }
                     activeInputView = new WeakReference<>(inputView);
                 }
+                currentInputView = activeInputView.get();
                 if (!restarting) {
                     activeSoftKeyboardView.clear();
                 }
                 activeController = getOrCreateControllerLocked(ims);
             }
-            if (previousInputView instanceof FrameLayout) {
-                final FrameLayout staleHost = (FrameLayout) previousInputView;
-                postToMain(() -> YandexT9CandidateBarView.removeFrom(staleHost));
-            }
+            final FrameLayout staleHost = previousInputView instanceof FrameLayout
+                    ? (FrameLayout) previousInputView : null;
+            final View hostToHide = currentInputView;
+            postToMain(() -> {
+                if (staleHost != null) {
+                    YandexT9CandidateBarView.removeFrom(staleHost);
+                }
+                if (uiRenderGeneration.get() == clearGen) {
+                    hideBarInPlaceNow(hostToHide);
+                }
+            });
             if (activeController != null) {
+                activeController.invalidateCachedLayout();
                 activeController.onInputViewStarted(fieldInfo, restarting);
             }
             schedulePostStartThemeResync(lifecycleGen);
@@ -180,6 +226,8 @@ public final class GboardYandexT9LifecycleRuntime {
             uiRenderGeneration.incrementAndGet();
             sessionLifecycleGeneration.incrementAndGet();
             cancelPendingThemeResync();
+            cachedBodySoftKeyboardRef = new WeakReference<>(null);
+            cachedHeaderSoftKeyboardRef = new WeakReference<>(null);
 
             YandexT9InputController activeController;
             View prevInput;
@@ -202,6 +250,29 @@ public final class GboardYandexT9LifecycleRuntime {
         }
     }
 
+    /**
+     * Static ABI entry invoked from {@code KeyboardViewHolder.dispatchTouchEvent(MotionEvent)}.
+     * Handles taps on injected native candidate cards inside {@code keyboard_header_view_holder}
+     * and classifies header tool button ({@code [⊞]}/{@code [🎙]}) taps accurately without wiping
+     * composing state when tapping a candidate card.
+     */
+    public static boolean interceptHeaderTouch(View headerHolder, MotionEvent event) {
+        try {
+            if (headerHolder == null || event == null) {
+                return false;
+            }
+            boolean consumed = GboardNativeCandidateBridge.handleHeaderTouch(
+                    headerHolder, event, HEADER_TAP_CALLBACK);
+            if (consumed) {
+                YandexT9Diagnostics.recordTouchConsumed();
+            }
+            return consumed;
+        } catch (Throwable t) {
+            logAndRecordError("interceptHeaderTouch", t);
+            return false;
+        }
+    }
+
     public static boolean interceptSoftKeyboardTouch(View softKeyboardView, MotionEvent event) {
         try {
             if (softKeyboardView == null || event == null) {
@@ -218,11 +289,8 @@ public final class GboardYandexT9LifecycleRuntime {
             boolean isHeader = isHeaderSoftKeyboardView(softKeyboardView);
             YandexT9Diagnostics.recordTouchSeen(isHeader);
             if (isHeader) {
-                if (currentController != null
-                        && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    currentController.onHeaderToolButtonTapped();
-                }
-                // Always return false so Gboard's native [⊞] / [🎙] header buttons handle the tap.
+                // Header touches (candidate cards vs [⊞]/[🎙] tool buttons) are classified
+                // accurately by interceptHeaderTouch; never wipe composing state here.
                 return false;
             }
 
@@ -274,6 +342,22 @@ public final class GboardYandexT9LifecycleRuntime {
         if (softKeyboardView == null) {
             return true;
         }
+        if (softKeyboardView == cachedBodySoftKeyboardRef.get()) {
+            return false;
+        }
+        if (softKeyboardView == cachedHeaderSoftKeyboardRef.get()) {
+            return true;
+        }
+        boolean isHeader = classifyHeaderSoftKeyboardView(softKeyboardView);
+        if (isHeader) {
+            cachedHeaderSoftKeyboardRef = new WeakReference<>(softKeyboardView);
+        } else {
+            cachedBodySoftKeyboardRef = new WeakReference<>(softKeyboardView);
+        }
+        return isHeader;
+    }
+
+    private static boolean classifyHeaderSoftKeyboardView(View softKeyboardView) {
         // Prefer explicit resource-name classification before height heuristics so compact,
         // landscape, or floating keyboard bodies (<120dp) are never misclassified as headers.
         View current = softKeyboardView;
@@ -522,7 +606,7 @@ public final class GboardYandexT9LifecycleRuntime {
         });
     }
 
-    private static void hideBarInPlaceNow(View fallbackInputView) {
+    private static void hideOverlayOnlyNow(View fallbackInputView) {
         YandexT9CandidateBarView.Handle handle;
         View currentInput;
         synchronized (LOCK) {
@@ -538,9 +622,16 @@ public final class GboardYandexT9LifecycleRuntime {
         if (currentInput instanceof FrameLayout && currentInput != fallbackInputView) {
             YandexT9CandidateBarView.hideFrom((FrameLayout) currentInput);
         }
+        GboardNativeCandidateBridge.restoreMiddleToolbarViews();
+    }
+
+    private static void hideBarInPlaceNow(View fallbackInputView) {
+        GboardNativeCandidateBridge.clear();
+        hideOverlayOnlyNow(fallbackInputView);
     }
 
     private static void detachBarNow(View fallbackInputView) {
+        GboardNativeCandidateBridge.clear();
         YandexT9CandidateBarView.Handle handle;
         View currentInput;
         synchronized (LOCK) {
@@ -557,23 +648,13 @@ public final class GboardYandexT9LifecycleRuntime {
         if (currentInput instanceof FrameLayout && currentInput != fallbackInputView) {
             YandexT9CandidateBarView.removeFrom((FrameLayout) currentInput);
         }
+        GboardNativeCandidateBridge.restoreMiddleToolbarViews();
     }
 
     private static final class RuntimeUiPort implements YandexT9InputController.UiPort {
         private final Context appContext;
         private final YandexT9CandidateBarView.Listener barListener =
                 new YandexT9CandidateBarView.Listener() {
-                    @Override
-                    public void onCandidateClicked(int index, String text) {
-                        YandexT9InputController ctrl;
-                        synchronized (LOCK) {
-                            ctrl = controller;
-                        }
-                        if (ctrl != null) {
-                            ctrl.onCandidateClicked(index, text, currentEditorPort());
-                        }
-                    }
-
                     @Override
                     public void onNeurocorrectClicked(String originalSentence,
                             String correctedSentence) {
@@ -633,28 +714,41 @@ public final class GboardYandexT9LifecycleRuntime {
                 String neuroOriginal,
                 String neuroCorrected) {
             final long renderGen = uiRenderGeneration.incrementAndGet();
+            final boolean hasNeuro = neuroOriginal != null && !neuroOriginal.isEmpty()
+                    && neuroCorrected != null && !neuroCorrected.isEmpty()
+                    && !neuroOriginal.equals(neuroCorrected);
             postToMain(() -> {
                 if (uiRenderGeneration.get() != renderGen) {
                     return;
                 }
                 View inputView = resolveInputView();
-                View softKeyboardView;
-                synchronized (LOCK) {
-                    softKeyboardView = activeSoftKeyboardView.get();
-                }
-                YandexT9CandidateBarView.Placement placement =
-                        YandexT9CandidateBarView.resolvePlacement(inputView, softKeyboardView);
-                if (placement == null) {
+                if (hasNeuro) {
+                    GboardNativeCandidateBridge.clear();
+                    View softKeyboardView;
+                    synchronized (LOCK) {
+                        softKeyboardView = activeSoftKeyboardView.get();
+                    }
+                    YandexT9CandidateBarView.Placement placement =
+                            YandexT9CandidateBarView.resolvePlacement(inputView, softKeyboardView);
+                    if (placement == null) {
+                        return;
+                    }
+                    YandexT9CandidateBarView.Handle handle =
+                            YandexT9CandidateBarView.showNeurocorrect(
+                                    placement, neuroOriginal, neuroCorrected, barListener);
+                    if (handle != null) {
+                        synchronized (LOCK) {
+                            activeBarHandle = new WeakReference<>(handle);
+                        }
+                    }
                     return;
                 }
-                YandexT9CandidateBarView.Handle handle = YandexT9CandidateBarView.showCandidates(
-                        placement, suggestions, verbatimTyped, willAutocorrect,
-                        neuroOriginal, neuroCorrected, barListener);
-                if (handle != null) {
-                    synchronized (LOCK) {
-                        activeBarHandle = new WeakReference<>(handle);
-                    }
-                }
+
+                // Word predictions are ALWAYS injected into Gboard's real original candidate cards
+                // (ZERO overlay strip over Frosted Glass).
+                hideOverlayOnlyNow(inputView);
+                GboardNativeCandidateBridge.bindCandidates(
+                        inputView, suggestions, verbatimTyped, willAutocorrect);
             });
         }
 
@@ -665,6 +759,7 @@ public final class GboardYandexT9LifecycleRuntime {
                 if (uiRenderGeneration.get() != renderGen) {
                     return;
                 }
+                GboardNativeCandidateBridge.clear();
                 View inputView = resolveInputView();
                 View softKeyboardView;
                 synchronized (LOCK) {
@@ -689,6 +784,16 @@ public final class GboardYandexT9LifecycleRuntime {
         public void hideBar() {
             final long renderGen = uiRenderGeneration.incrementAndGet();
             hideBarOnMain(renderGen);
+        }
+
+        @Override
+        public String getNativeCenterCandidateText() {
+            return GboardNativeCandidateBridge.getCapturedStockCenterText();
+        }
+
+        @Override
+        public void runOnUiThread(Runnable action) {
+            postToMain(action);
         }
 
         @Override

@@ -36,6 +36,7 @@ internal val gboardYandexT9LifecyclePatch = bytecodePatch(
         val onFinishInputViewTarget = GboardVersionBindings.editingApOnfinishinputview
         val onWindowHiddenTarget = GboardVersionBindings.calculatorHidden
         val softKeyboardTouchTarget = GboardVersionBindings.clipboardSelectAllTouch
+        val headerTouchTarget = GboardVersionBindings.swipeDismissHeaderDispatch
 
         val inputView = inputViewField.resolve(this)
         check(!AccessFlags.STATIC.isSet(inputView.accessFlags)) {
@@ -108,6 +109,7 @@ internal val gboardYandexT9LifecyclePatch = bytecodePatch(
             )
 
         wrapSoftKeyboardTouch(softKeyboardTouchTarget)
+        wrapHeaderHolderTouch(headerTouchTarget)
     }
 }
 
@@ -207,8 +209,39 @@ private fun BytecodePatchContext.wrapOnStartInputView(
  * interceptors such as Clipboard Select All.
  */
 private fun BytecodePatchContext.wrapSoftKeyboardTouch(binding: GboardMethodTarget) {
+    wrapTouchDispatch(
+        binding = binding,
+        callId = RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_SOFT_KEYBOARD_TOUCH,
+        stockHelperName = STOCK_TOUCH_HELPER_NAME,
+        continueLabel = "yandex_t9_continue_touch",
+        targetDescription = "SoftKeyboardView",
+    )
+}
+
+/**
+ * Wraps `KeyboardViewHolder.dispatchTouchEvent(MotionEvent)` using the same composable
+ * private-helper wrapper pattern so it composes cleanly with `GboardSwipeDismissBytecodePatch`
+ * regardless of patch application order.
+ */
+private fun BytecodePatchContext.wrapHeaderHolderTouch(binding: GboardMethodTarget) {
+    wrapTouchDispatch(
+        binding = binding,
+        callId = RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH,
+        stockHelperName = STOCK_HEADER_TOUCH_HELPER_NAME,
+        continueLabel = "yandex_t9_continue_header_touch",
+        targetDescription = "KeyboardViewHolder",
+    )
+}
+
+private fun BytecodePatchContext.wrapTouchDispatch(
+    binding: GboardMethodTarget,
+    callId: RuntimeCallId,
+    stockHelperName: String,
+    continueLabel: String,
+    targetDescription: String,
+) {
     check(binding.parameterTypes == listOf(MOTION_EVENT_TYPE) && binding.returnType == "Z") {
-        "Unexpected SoftKeyboardView touch signature: ${binding.reference}"
+        "Unexpected $targetDescription touch signature: ${binding.reference}"
     }
     check(
         isYandexT9ViewCompatible(binding.ownerDescriptor) { type ->
@@ -219,8 +252,8 @@ private fun BytecodePatchContext.wrapSoftKeyboardTouch(binding: GboardMethodTarg
     }
     val clazz = binding.ownerClass(this)
     val target = binding.resolve(clazz)
-    val abi = RuntimeAbiCatalog.abi(RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_SOFT_KEYBOARD_TOUCH)
-    val hasStockHelper = clazz.methods.any { it.name == STOCK_TOUCH_HELPER_NAME }
+    val abi = RuntimeAbiCatalog.abi(callId)
+    val hasStockHelper = clazz.methods.any { it.name == stockHelperName }
     val hasInterceptCall = clazz.methods.any { method ->
         method.implementation?.instructions?.any { it.isMethodReference(abi.reference) } == true
     }
@@ -236,7 +269,7 @@ private fun BytecodePatchContext.wrapSoftKeyboardTouch(binding: GboardMethodTarg
     clazz.methods.add(
         ImmutableMethod(
             owner,
-            STOCK_TOUCH_HELPER_NAME,
+            stockHelperName,
             target.parameters,
             binding.returnType,
             AccessFlags.PRIVATE.value or AccessFlags.FINAL.value,
@@ -255,15 +288,12 @@ private fun BytecodePatchContext.wrapSoftKeyboardTouch(binding: GboardMethodTarg
         accessFlags = target.accessFlags,
         registerCount = binding.parameterTypes.size + 2,
         body = """
-            ${RuntimeCallEmitter.invoke(
-                RuntimeCallId.YANDEX_T9_RUNTIME_INTERCEPT_SOFT_KEYBOARD_TOUCH,
-                "p0 .. p1",
-            )}
+            ${RuntimeCallEmitter.invoke(callId, "p0 .. p1")}
             move-result v0
-            if-eqz v0, :yandex_t9_continue_touch
+            if-eqz v0, :$continueLabel
             return v0
-            :yandex_t9_continue_touch
-            invoke-direct/range {p0 .. p1}, $owner->$STOCK_TOUCH_HELPER_NAME${binding.descriptor}
+            :$continueLabel
+            invoke-direct/range {p0 .. p1}, $owner->$stockHelperName${binding.descriptor}
             move-result v0
             return v0
         """.trimIndent(),
@@ -312,6 +342,7 @@ private const val SELECTION_HELPER_REGISTER_COUNT = 4
 private const val SELECTION_HELPER_NAME = "gboardPatchesYandexT9Selection"
 private const val STOCK_START_INPUT_VIEW_HELPER_NAME = "gboardPatchesYandexT9StockOnStartInputView"
 private const val STOCK_TOUCH_HELPER_NAME = "gboardPatchesYandexT9StockTouch"
+private const val STOCK_HEADER_TOUCH_HELPER_NAME = "gboardPatchesYandexT9StockHeaderTouch"
 private const val EDITOR_INFO_TYPE = "Landroid/view/inputmethod/EditorInfo;"
 private const val MOTION_EVENT_TYPE = "Landroid/view/MotionEvent;"
 private const val FRAME_LAYOUT_TYPE = "Landroid/widget/FrameLayout;"

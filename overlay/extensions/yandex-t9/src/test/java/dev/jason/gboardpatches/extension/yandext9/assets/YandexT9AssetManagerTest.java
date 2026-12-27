@@ -395,6 +395,82 @@ public class YandexT9AssetManagerTest {
         assertEquals(3, attempts.get());
     }
 
+    @Test
+    public void cachesReadinessChecksAndInvalidatesOnMutationsAndExplicitInvalidate() throws Exception {
+        byte[] soBytes = "ELF-CACHE-TEST".getBytes(StandardCharsets.UTF_8);
+        byte[] dictBytes = "DICT-CACHE-TEST".getBytes(StandardCharsets.UTF_8);
+        byte[] multiBytes = "MULTI-CACHE-TEST".getBytes(StandardCharsets.UTF_8);
+
+        YandexT9AssetCatalog.NativeLibEntry t9Spec = new YandexT9AssetCatalog.NativeLibEntry(
+                "lib/arm64-v8a/libjni_ykeyboard3.so",
+                "libjni_ykeyboard3.so",
+                soBytes.length,
+                hexDigest(soBytes, "SHA-256")
+        );
+        YandexT9AssetCatalog.AssetFileEntry ruMain = new YandexT9AssetCatalog.AssetFileEntry(
+                "https://example.invalid/ru.bin",
+                hexDigest(dictBytes, "MD5"),
+                dictBytes.length,
+                dictBytes.length,
+                "main_ru",
+                false
+        );
+        YandexT9AssetCatalog.AssetFileEntry multiEntry = new YandexT9AssetCatalog.AssetFileEntry(
+                "https://example.invalid/multi.bin",
+                hexDigest(multiBytes, "MD5"),
+                multiBytes.length,
+                multiBytes.length,
+                "multi_autocc_shared",
+                false
+        );
+        Map<String, YandexT9AssetCatalog.AssetFileEntry> shared = new LinkedHashMap<>();
+        shared.put("multi_autocc", multiEntry);
+        Map<String, YandexT9AssetCatalog.LanguagePack> langs = new LinkedHashMap<>();
+        langs.put("ru", new YandexT9AssetCatalog.LanguagePack("ru", ruMain, null));
+
+        File nativeDir = tempFolder.newFolder("native_cache");
+        File dataDir = tempFolder.newFolder("data_cache");
+        YandexT9AssetCatalog catalog = new YandexT9AssetCatalog(
+                1,
+                new YandexT9AssetCatalog.ApkSource("v9", "", 0L, ""),
+                Collections.singletonList(t9Spec),
+                Collections.<YandexT9AssetCatalog.NativeLibEntry>emptyList(),
+                shared,
+                langs
+        );
+        YandexT9AssetManager manager = new YandexT9AssetManager(nativeDir, dataDir, catalog);
+
+        // Prime negative cache entries
+        assertFalse(manager.isCoreEngineReady());
+        assertFalse(manager.isLanguageDownloaded("ru"));
+        assertFalse(manager.isMultiAutoccDownloaded());
+
+        // External file drop without manager mutation serves cached false (zero disk stat on hot path)
+        File externalSo = new File(nativeDir, "libjni_ykeyboard3.so");
+        writeBytes(externalSo, soBytes);
+        assertFalse("Core readiness must remain cached until invalidated", manager.isCoreEngineReady());
+
+        // Explicit invalidateCache() picks up external disk changes immediately
+        manager.invalidateCache();
+        assertTrue(manager.isCoreEngineReady());
+
+        // Manager installVerifiedAssetFile automatically invalidates language & shared caches
+        File dictTmp = tempFolder.newFile("ru_cache.tmp");
+        writeBytes(dictTmp, dictBytes);
+        manager.installVerifiedAssetFile(dictTmp, ruMain, manager.getDictDir("ru"), false);
+        assertTrue(manager.isLanguageDownloaded("ru"));
+
+        File multiTmp = tempFolder.newFile("multi_cache.tmp");
+        writeBytes(multiTmp, multiBytes);
+        manager.installVerifiedAssetFile(
+                multiTmp, multiEntry, new File(dataDir, "shared"), false);
+        assertTrue(manager.isMultiAutoccDownloaded());
+
+        // deleteLanguage automatically invalidates language cache
+        assertTrue(manager.deleteLanguage("ru"));
+        assertFalse(manager.isLanguageDownloaded("ru"));
+    }
+
     private static byte[] buildZipBytes(String[][] entries) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {

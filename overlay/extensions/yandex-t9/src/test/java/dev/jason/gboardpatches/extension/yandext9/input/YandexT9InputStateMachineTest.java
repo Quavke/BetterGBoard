@@ -9,12 +9,19 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostics;
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexNeurocorrectEngine;
@@ -28,6 +35,47 @@ import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 public final class YandexT9InputStateMachineTest {
     private static final long LONG_PRESS_MS = 400L;
     private static final float TOUCH_SLOP_PX = 16f;
+    private static final Executor DIRECT_EXECUTOR = new Executor() {
+        @Override
+        public void execute(Runnable command) {
+            command.run();
+        }
+    };
+
+    private static YandexT9InputController newController(
+            YandexT9InputController.EnginePort engine,
+            YandexT9InputController.NeurocorrectPort neuro,
+            YandexT9InputController.SettingsPort settings,
+            YandexT9InputController.UiPort ui) {
+        return new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                DIRECT_EXECUTOR, YandexT9InputController.FAST_SPACE_WAIT_MS);
+    }
+
+    /**
+     * Simulates stock Gboard committing a key natively whenever {@code controller.onTouchEvent}
+     * returns {@code false} (pass-through).
+     */
+    private static boolean tapLetterPassThrough(
+            YandexT9InputController controller,
+            GboardKeyLayoutInspector.LayoutSnapshot layout,
+            YandexT9InputController.TextEditorPort editor,
+            String keyLabel,
+            String expectedNativeCommit,
+            long downTimeMs) {
+        GboardKeyLayoutInspector.KeyInfo key = findKeyByText(layout, keyLabel);
+        assertNotNull("Missing test key: " + keyLabel, key);
+        assertFalse(controller.onTouchEvent(
+                layout, editor, YandexT9InputController.ACTION_DOWN,
+                0, key.centerX(), key.centerY(), downTimeMs));
+        boolean consumed = controller.onTouchEvent(
+                layout, editor, YandexT9InputController.ACTION_UP,
+                0, key.centerX(), key.centerY(), downTimeMs + 30L);
+        if (!consumed) {
+            editor.commitText(expectedNativeCommit, 1);
+        }
+        return consumed;
+    }
 
     @Test
     public void testTypingSpacebarAutocorrectAndBackspaceUndo() {
@@ -46,34 +94,27 @@ public final class YandexT9InputStateMachineTest {
                 Collections.<String>emptyList(),
                 false);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
                 false);
 
-        // Type "привт"
+        // Type "привт" -> ordinary letter taps PASS THROUGH natively (return false, ZERO ACTION_CANCEL!)
         long t = 1000L;
         for (String ch : new String[] {"п", "р", "и", "в", "т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull("Missing test key: " + ch, key);
-            assertFalse(controller.onTouchEvent(
-                    ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t));
-            assertTrue(controller.onTouchEvent(
-                    ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 40L));
+            assertFalse("Ordinary letter tap must pass through natively to Gboard",
+                    tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 90L;
         }
 
         assertEquals("привт", editor.getFullText());
         assertEquals("привт", controller.getComposingWord());
         assertTrue(ui.lastWillAutocorrect);
-        assertEquals(5, ui.syntheticCancelCount);
+        assertEquals("Ordinary letter taps must emit 0 synthetic cancels", 0, ui.syntheticCancelCount);
         assertEquals(1, engine.layoutUpdateCount);
 
-        // Tap spacebar -> autocorrects to "привет "
+        // Tap spacebar -> autocorrects to "привет " (intercepted!)
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
                 Collections.singletonList(
                         new YandexT9ProtoModels.SuggestionItem("как", 0, "", null)),
@@ -94,6 +135,7 @@ public final class YandexT9InputStateMachineTest {
         assertEquals("привет ", editor.getFullText());
         assertEquals("", controller.getComposingWord());
         assertEquals("привт->привет", engine.lastAcceptedRecord);
+        assertEquals(1, ui.syntheticCancelCount);
 
         // 1-tap Backspace -> undoes autocorrection and restores literal "привт" as composing
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
@@ -119,13 +161,15 @@ public final class YandexT9InputStateMachineTest {
         assertFalse("Undone word must not immediately highlight autocorrect again",
                 ui.lastWillAutocorrect);
 
-        // Tapping spacebar again commits literal "привт " (without re-autocorrecting!)
+        // Tapping spacebar again (no autocorrect, stock center null) passes Space through natively!
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t));
-        assertTrue(controller.onTouchEvent(
-                ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 35L));
+        assertFalse("Non-autocorrect Space with safe stock center must pass through natively",
+                controller.onTouchEvent(
+                        ruLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, spaceKey.centerX(), spaceKey.centerY(), t + 35L));
+        editor.commitText(" ", 1);
 
         assertEquals("привт ", editor.getFullText());
     }
@@ -147,8 +191,7 @@ public final class YandexT9InputStateMachineTest {
                 Collections.<String>emptyList(),
                 false);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "com.example.chat"),
@@ -178,6 +221,7 @@ public final class YandexT9InputStateMachineTest {
         assertEquals(1, ui.syntheticCancelCount);
         assertTrue(ui.swipeTrailUpdateCount >= 2);
         assertTrue(ui.swipeTrailClearCount >= 1);
+        assertTrue(ui.runOnUiThreadCount >= 1);
         assertTrue(engine.lastQueryWasSwipe);
         assertTrue(engine.lastQueryPointCount >= 3);
         assertEquals("привет", editor.getFullText());
@@ -272,8 +316,7 @@ public final class YandexT9InputStateMachineTest {
         FakeTextEditor editor = new FakeTextEditor();
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "com.example.notes"),
@@ -301,8 +344,8 @@ public final class YandexT9InputStateMachineTest {
         // Symbols/numeric keyboard (<15 letter keys) also falls through transparently
         FakeEngine loadedEngine = new FakeEngine("en");
         settings.coreEngineReady = true;
-        YandexT9InputController loadedController = new YandexT9InputController(
-                loadedEngine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController loadedController = newController(
+                loadedEngine, neuro, settings, ui);
         loadedController.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "com.example.notes"),
@@ -327,8 +370,7 @@ public final class YandexT9InputStateMachineTest {
         FakeTextEditor editor = new FakeTextEditor();
         GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "com.example.editor"),
@@ -350,12 +392,7 @@ public final class YandexT9InputStateMachineTest {
         assertEquals("", editor.getFullText());
 
         // 2. Horizontal drag on spacebar while composing delegates to stock Cursor Trackpad
-        assertFalse(controller.onTouchEvent(
-                enLayout, editor, YandexT9InputController.ACTION_DOWN,
-                0, keyA.centerX(), keyA.centerY(), 2000L));
-        assertTrue(controller.onTouchEvent(
-                enLayout, editor, YandexT9InputController.ACTION_UP,
-                0, keyA.centerX(), keyA.centerY(), 2040L));
+        assertFalse(tapLetterPassThrough(controller, enLayout, editor, "a", "a", 2000L));
         assertEquals("a", controller.getComposingWord());
         int cancelsAfterTap = ui.syntheticCancelCount;
 
@@ -390,8 +427,7 @@ public final class YandexT9InputStateMachineTest {
         editor.commitText("привет как ", 1);
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -400,21 +436,17 @@ public final class YandexT9InputStateMachineTest {
         // Type "дела" and press space -> triggers neurocorrect on "привет как дела"
         long t = 100L;
         for (String ch : new String[] {"д", "е", "л", "а"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 60L;
         }
         GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
                 ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
         assertNotNull(spaceKey);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
 
         assertEquals("привет как дела", neuro.lastRequestedSentence);
         assertNotNull(neuro.lastCallback);
@@ -461,8 +493,7 @@ public final class YandexT9InputStateMachineTest {
         FakeTextEditor editor = new FakeTextEditor();
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -481,57 +512,68 @@ public final class YandexT9InputStateMachineTest {
         assertNotNull(kEnter);
 
         // 1. Overlapping 3-tap sequence while ptr0 stays down: ptr0 DOWN 'п', ptr1 DOWN/UP 'р',
-        //    ptr2 DOWN/UP 'и', ptr0 final UP -> none of the 3 letters are dropped.
+        //    ptr2 DOWN/UP 'и', ptr0 final UP -> all pass through natively with ZERO ACTION_CANCEL,
+        //    and none of the 3 letters are dropped or reordered!
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, kP.centerX(), kP.centerY(), 1000L));
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
                 1, kR.centerX(), kR.centerY(), 1030L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("п", 1); // Gboard native rollover commit on ptr1 DOWN
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
                 1, kR.centerX(), kR.centerY(), 1060L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("р", 1);
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
                 2, kI.centerX(), kI.centerY(), 1090L));
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
                 2, kI.centerX(), kI.centerY(), 1120L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("и", 1);
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
                 0, kP.centerX(), kP.centerY(), 1150L));
 
         assertEquals("при", editor.getFullText());
         assertEquals("при", controller.getComposingWord());
-        assertEquals(1, ui.syntheticCancelCount);
+        assertEquals("Multi-touch letter typing must emit 0 synthetic cancels",
+                0, ui.syntheticCancelCount);
 
-        // 2. Overlapping letter + punctuation '.' -> finalizes composing and commits '.'
+        // 2. Overlapping letter + punctuation '.' -> passes through cleanly and clears composing on '.' UP
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, kP.centerX(), kP.centerY(), 2000L));
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
                 1, kDot.centerX(), kDot.centerY(), 2030L));
-        assertEquals("Composing must finalize before punctuation", "", controller.getComposingWord());
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("п", 1);
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
                 1, kDot.centerX(), kDot.centerY(), 2060L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText(".", 1);
+        assertEquals("Composing must finalize on clause punctuation", "", controller.getComposingWord());
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
                 0, kP.centerX(), kP.centerY(), 2090L));
         assertEquals("прип.", editor.getFullText());
 
-        // 3. Overlapping letter + ENTER -> finalizes composing and commits newline
+        // 3. Overlapping letter + ENTER -> passes through cleanly, finalizes composing, marks layout dirty
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, kR.centerX(), kR.centerY(), 3000L));
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
                 1, kEnter.centerX(), kEnter.centerY(), 3030L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("р", 1);
+        assertEquals("", controller.getComposingWord());
+        assertTrue(controller.isLayoutCacheDirtyForTest());
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
                 1, kEnter.centerX(), kEnter.centerY(), 3060L));
-        assertTrue(controller.onTouchEvent(
+        editor.commitText("\n", 1);
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
                 0, kR.centerX(), kR.centerY(), 3090L));
         assertEquals("прип.р\n", editor.getFullText());
@@ -548,8 +590,7 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
         assertNotNull(kP);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         YandexT9InputController.EditorFieldInfo field =
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "com.example.app");
@@ -589,8 +630,7 @@ public final class YandexT9InputStateMachineTest {
                 Collections.<String>emptyList(),
                 false);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -605,15 +645,12 @@ public final class YandexT9InputStateMachineTest {
         assertNotNull(spaceKey);
         assertNotNull(backspaceKey);
 
-        // Type 'п' and autocorrect to "привет " on space
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                0, kP.centerX(), kP.centerY(), 100L);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, kP.centerX(), kP.centerY(), 140L);
+        // Type 'п' (native pass-through) and autocorrect to "привет " on space
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "п", "п", 100L));
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), 200L);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), 240L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), 240L));
         assertEquals("привет ", editor.getFullText());
         int cancelsBefore = ui.syntheticCancelCount;
 
@@ -733,8 +770,7 @@ public final class YandexT9InputStateMachineTest {
                 Collections.<String>emptyList(),
                 false);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.setMonotonicClockForTest(clock);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
@@ -743,22 +779,19 @@ public final class YandexT9InputStateMachineTest {
 
         long t = 1000L;
         for (String ch : new String[] {"п", "р", "и", "в", "т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 25L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 50L;
             clock.advance(50L);
         }
         assertEquals("привт", controller.getComposingWord());
         assertFalse(ui.barHidden);
 
-        // 1. Stale Binder callback within 250ms grace window (even if editor lags behind) keeps state.
+        // 1. Stale Binder callback within 250ms grace window skips Binder IPC & keeps state.
         clock.advance(100L);
         FakeTextEditor laggingEmptyEditor = new FakeTextEditor();
         controller.onSelectionUpdated(0, 0, laggingEmptyEditor);
+        assertEquals("Typing grace window must skip getTextBeforeCursor Binder IPC",
+                0, laggingEmptyEditor.textBeforeCursorCalls);
         assertEquals("привт", controller.getComposingWord());
         assertFalse(ui.barHidden);
 
@@ -801,23 +834,19 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
         assertTrue("Shifted layout must report shifted=true", shiftedRuLayout.shifted);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
                 false);
 
-        // 1. Single-shot auto-shift: Gboard stays visually shifted because of ACTION_CANCEL,
-        //    yet 2nd+ letters are lowercased ("Привет") and capMode=1 is passed to engine.
+        // 1. Single-shot auto-shift: 1st letter uppercase, 2nd+ lowercased ("Привет"), capMode=1.
         long t = 1000L;
-        for (String ch : new String[] {"П", "Р", "И", "В", "Е", "Т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
-            assertNotNull("Missing shifted key: " + ch, key);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+        String[] word1Keys = new String[] {"П", "Р", "И", "В", "Е", "Т"};
+        String[] word1Expected = new String[] {"П", "р", "и", "в", "е", "т"};
+        for (int i = 0; i < word1Keys.length; i++) {
+            assertFalse(tapLetterPassThrough(
+                    controller, shiftedRuLayout, editor, word1Keys[i], word1Expected[i], t));
             t += 70L;
         }
         assertEquals("Привет", editor.getFullText());
@@ -831,27 +860,28 @@ public final class YandexT9InputStateMachineTest {
         assertNotNull(spaceKey);
         controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
         t += 100L;
 
-        for (String ch : new String[] {"К", "А", "К"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+        String[] word2Keys = new String[] {"К", "А", "К"};
+        String[] word2Expected = new String[] {"к", "а", "к"};
+        for (int i = 0; i < word2Keys.length; i++) {
+            assertFalse(tapLetterPassThrough(
+                    controller, shiftedRuLayout, editor, word2Keys[i], word2Expected[i], t));
             t += 70L;
         }
         assertEquals("Привет как", editor.getFullText());
+        assertEquals("как", controller.getComposingWord());
         assertEquals(YandexT9InputController.CAP_MODE_LOWER, engine.lastCapMode);
 
         // Space before Caps Lock word.
         controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
         t += 100L;
 
         // 2. Double-tap Shift -> Caps Lock keeps all letters uppercase and passes capMode=2.
@@ -871,15 +901,11 @@ public final class YandexT9InputStateMachineTest {
 
         settings.autocorrectEnabled = false;
         for (String ch : new String[] {"Д", "Е", "Л", "А"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, shiftedRuLayout, editor, ch, ch, t));
             t += 70L;
         }
         assertEquals("Привет как ДЕЛА", editor.getFullText());
+        assertEquals("ДЕЛА", controller.getComposingWord());
         assertEquals(YandexT9InputController.CAP_MODE_ALL_CAPS, engine.lastCapMode);
         assertFalse("Autocorrect setting must flow to engine query", engine.lastAutocorrectEnabled);
     }
@@ -895,14 +921,14 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.KeyInfo keyP = findKeyByText(ruLayout, "п");
         assertNotNull(keyP);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
                 false);
 
         controller.setCachedGestureLayoutForTest(ruLayout);
+        assertFalse(controller.isLayoutCacheDirtyForTest());
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, keyP.centerX(), keyP.centerY(), 1000L));
@@ -915,13 +941,29 @@ public final class YandexT9InputStateMachineTest {
         assertSame("cachedGestureLayout must stay valid during ACTION_MOVE",
                 ruLayout, controller.getCachedGestureLayout());
 
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
                 0, keyP.centerX() + 2f, keyP.centerY(), 1045L));
-        assertNull("cachedGestureLayout must clear after final ACTION_UP",
-                controller.getCachedGestureLayout());
+        assertSame("cachedGestureLayout must remain cached across consecutive taps",
+                ruLayout, controller.getCachedGestureLayout());
+        assertFalse("Ordinary letter tap must not dirty layout cache",
+                controller.isLayoutCacheDirtyForTest());
 
-        // ACTION_CANCEL must also clear cachedGestureLayout.
+        // Shift tap marks layout cache dirty so next ACTION_DOWN refreshes layout once
+        GboardKeyLayoutInspector.KeyInfo shiftKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SHIFT);
+        assertNotNull(shiftKey);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, shiftKey.centerX(), shiftKey.centerY(), 1100L);
+        assertTrue("SHIFT tap must mark layout cache dirty", controller.isLayoutCacheDirtyForTest());
+
+        // invalidateCachedLayout() marks cache dirty explicitly
+        controller.setCachedGestureLayoutForTest(ruLayout);
+        assertFalse(controller.isLayoutCacheDirtyForTest());
+        controller.invalidateCachedLayout();
+        assertTrue(controller.isLayoutCacheDirtyForTest());
+
+        // ACTION_CANCEL clears cachedGestureLayout and marks dirty
         controller.setCachedGestureLayoutForTest(ruLayout);
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, keyP.centerX(), keyP.centerY(), 2000L);
@@ -929,6 +971,25 @@ public final class YandexT9InputStateMachineTest {
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_CANCEL,
                 0, keyP.centerX(), keyP.centerY(), 2020L);
         assertNull(controller.getCachedGestureLayout());
+        assertTrue(controller.isLayoutCacheDirtyForTest());
+
+        // Fast 2-anchor snapshot validation guards: null safety + Shift / ?123 / language switch checks
+        assertFalse(GboardKeyLayoutInspector.isSnapshotStillValid(null, null));
+        assertFalse(GboardKeyLayoutInspector.isSnapshotStillValid(ruLayout, null));
+        assertTrue(GboardKeyLayoutInspector.matchesAnchorLabels(
+                "й", "й", true, true, "Русский", "Русский", "Пробел", "Пробел"));
+        assertFalse("Shift change must invalidate anchor match",
+                GboardKeyLayoutInspector.matchesAnchorLabels(
+                        "й", "Й", true, true, "Русский", "Русский", "Пробел", "Пробел"));
+        assertFalse("Symbols (?123) change must invalidate anchor match",
+                GboardKeyLayoutInspector.matchesAnchorLabels(
+                        "й", "1", true, true, "Русский", "Русский", "Пробел", "Пробел"));
+        assertFalse("Language switch on letter key must invalidate anchor match",
+                GboardKeyLayoutInspector.matchesAnchorLabels(
+                        "й", "q", true, true, "Русский", "English", "Пробел", "Space"));
+        assertFalse("Same-script spacebar language switch must invalidate anchor match",
+                GboardKeyLayoutInspector.matchesAnchorLabels(
+                        "й", "й", true, true, "Русский", "Українська", "Пробел", "Пробіл"));
     }
 
     @Test
@@ -942,35 +1003,54 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
         GboardKeyLayoutInspector.KeyInfo keyP = findKeyByText(ruLayout, "п");
         GboardKeyLayoutInspector.KeyInfo keyR = findKeyByText(ruLayout, "р");
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
         assertNotNull(keyP);
         assertNotNull(keyR);
+        assertNotNull(spaceKey);
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
                 false);
 
+        // Two-thumb letter rollover passes through natively without emitting synthetic cancel
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, keyP.centerX(), keyP.centerY(), 1000L));
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
                 1, keyR.centerX(), keyR.centerY(), 1035L));
+        editor.commitText("п", 1);
 
-        assertEquals("armSecondaryPointer must NOT overwrite gestureDownTimeMs",
+        assertEquals("Secondary pointer must NOT overwrite gestureDownTimeMs",
                 1000L, controller.getLastDownTimeMs());
-        assertEquals("Synthetic cancel must carry original gestureDownTimeMs",
-                1000L, ui.lastSyntheticCancelDownTimeMs);
+        assertEquals(0, ui.syntheticCancelCount);
 
-        assertTrue(controller.onTouchEvent(
+        assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
                 1, keyR.centerX(), keyR.centerY(), 1065L));
+        editor.commitText("р", 1);
+
+        // Overlapping Space tap while ptr0 is still down -> synthetic cancel carries original downTime 1000L!
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
+                2, spaceKey.centerX(), spaceKey.centerY(), 1080L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
+                2, spaceKey.centerX(), spaceKey.centerY(), 1095L));
+        assertEquals("Synthetic cancel must carry original gestureDownTimeMs",
+                1000L, ui.lastSyntheticCancelDownTimeMs);
         assertTrue(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, keyP.centerX(), keyP.centerY(), 1100L));
-        assertEquals("пр", editor.getFullText());
+                0, keyP.centerX(), keyP.centerY(), 1120L));
+        assertEquals("привет ", editor.getFullText());
     }
 
     @Test
@@ -983,8 +1063,7 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
         GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -999,13 +1078,11 @@ public final class YandexT9InputStateMachineTest {
                 Collections.<String>emptyList(),
                 false);
         long t = 1000L;
-        for (String ch : new String[] {"П", "Р", "И", "В", "К", "Т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+        String[] privktKeys = new String[] {"П", "Р", "И", "В", "К", "Т"};
+        String[] privktExpected = new String[] {"П", "р", "и", "в", "к", "т"};
+        for (int i = 0; i < privktKeys.length; i++) {
+            assertFalse(tapLetterPassThrough(
+                    controller, shiftedRuLayout, editor, privktKeys[i], privktExpected[i], t));
             t += 70L;
         }
         assertEquals("Привкт", editor.getFullText());
@@ -1028,12 +1105,7 @@ public final class YandexT9InputStateMachineTest {
                         new YandexT9ProtoModels.SuggestionItem("другой", 0, "", null)),
                 false, Collections.<String>emptyList(), false);
         for (String ch : new String[] {"р", "у", "д"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 70L;
         }
         assertEquals("Привет руд", editor.getFullText());
@@ -1043,18 +1115,13 @@ public final class YandexT9InputStateMachineTest {
         assertEquals("Verbatim tap must not delete/re-insert existing text",
                 deletesBeforeVerbatim, editor.deleteCount);
 
-        // 4. Space autocorrect -> Backspace undo -> Space non-autocorrect (all zero duplication!).
+        // 4. Space autocorrect -> Backspace undo -> normal Backspace pass-through -> Space pass-through.
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
                 Collections.singletonList(
                         new YandexT9ProtoModels.SuggestionItem("мир", 0, "", null)),
                 true, Collections.<String>emptyList(), false);
         for (String ch : new String[] {"м", "и", "т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 70L;
         }
         assertEquals("Привет руд мит", editor.getFullText());
@@ -1068,35 +1135,38 @@ public final class YandexT9InputStateMachineTest {
 
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
         t += 80L;
         assertEquals("Привет руд мир ", editor.getFullText());
 
-        // Undo autocorrect via Backspace
+        // Undo autocorrect via Backspace (intercepted!)
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, bsKey.centerX(), bsKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L));
         t += 80L;
         assertEquals("Привет руд мит", editor.getFullText());
         assertEquals("мит", controller.getComposingWord());
         assertEquals("мит", ui.lastVerbatimTyped);
 
-        // Normal composing backspace deletes 1 char cleanly
+        // Normal composing backspace passes through natively to Gboard (returns false!)
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, bsKey.centerX(), bsKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        assertFalse("Ordinary composing Backspace must pass through natively",
+                controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, bsKey.centerX(), bsKey.centerY(), t + 30L));
+        editor.deleteSurroundingText(1, 0);
         t += 80L;
         assertEquals("Привет руд ми", editor.getFullText());
         assertEquals("ми", controller.getComposingWord());
 
-        // Non-autocorrect Space appends ONLY space (never duplicates "ми")
+        // Non-autocorrect Space passes through natively (never duplicates "ми")
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
         t += 80L;
         assertEquals("Привет руд ми ", editor.getFullText());
 
@@ -1144,7 +1214,7 @@ public final class YandexT9InputStateMachineTest {
         t += 100L;
         assertEquals("привет ", swipeEditor.getFullText());
 
-        // Swipe "дела" then immediately tap letter 'к' -> "привет дела к" (zero duplication)
+        // Swipe "дела" then immediately tap letter 'к' -> controller inserts space, Gboard commits 'к'
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
                 Collections.singletonList(
                         new YandexT9ProtoModels.SuggestionItem("дела", 0, "", null)),
@@ -1158,10 +1228,7 @@ public final class YandexT9InputStateMachineTest {
         t += 120L;
         assertEquals("привет дела", swipeEditor.getFullText());
 
-        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_DOWN,
-                0, kK.centerX(), kK.centerY(), t);
-        controller.onTouchEvent(ruLayout, swipeEditor, YandexT9InputController.ACTION_UP,
-                0, kK.centerX(), kK.centerY(), t + 30L);
+        assertFalse(tapLetterPassThrough(controller, ruLayout, swipeEditor, "к", "к", t));
         assertEquals("привет дела к", swipeEditor.getFullText());
     }
 
@@ -1179,8 +1246,7 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
         GboardKeyLayoutInspector.LayoutSnapshot symbolsLayout = buildSymbolsLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.setMonotonicClockForTest(clock);
         YandexT9InputController.EditorFieldInfo field =
                 new YandexT9InputController.EditorFieldInfo(
@@ -1201,10 +1267,7 @@ public final class YandexT9InputStateMachineTest {
                 Collections.singletonList(
                         new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
                 true, Collections.<String>emptyList(), false);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                0, kP.centerX(), kP.centerY(), 1000L);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, kP.centerX(), kP.centerY(), 1030L);
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "п", "п", 1000L));
 
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
                 Collections.singletonList(
@@ -1212,8 +1275,8 @@ public final class YandexT9InputStateMachineTest {
                 false, Collections.<String>emptyList(), false);
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), 1100L);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), 1130L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), 1130L));
         assertFalse("Next-word bar should be visible", ui.barHidden);
         assertEquals("привет ", editor.getFullText());
 
@@ -1278,10 +1341,7 @@ public final class YandexT9InputStateMachineTest {
 
         // 6. onHeaderToolButtonTapped hides bar & clears composing without altering editor text
         HostStripsComposingEditor hdrEditor = new HostStripsComposingEditor();
-        controller.onTouchEvent(ruLayout, hdrEditor, YandexT9InputController.ACTION_DOWN,
-                0, kP.centerX(), kP.centerY(), 3000L);
-        controller.onTouchEvent(ruLayout, hdrEditor, YandexT9InputController.ACTION_UP,
-                0, kP.centerX(), kP.centerY(), 3030L);
+        assertFalse(tapLetterPassThrough(controller, ruLayout, hdrEditor, "п", "п", 3000L));
         assertEquals("п", hdrEditor.getFullText());
         assertFalse(ui.barHidden);
         controller.onHeaderToolButtonTapped();
@@ -1318,8 +1378,7 @@ public final class YandexT9InputStateMachineTest {
         HostStripsComposingEditor editor = new HostStripsComposingEditor();
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -1338,12 +1397,7 @@ public final class YandexT9InputStateMachineTest {
                 true, Collections.<String>emptyList(), false);
         long t = 1000L;
         for (String ch : new String[] {"п", "р", "и", "в", "т"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 60L;
         }
         assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
@@ -1400,8 +1454,7 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
         GboardKeyLayoutInspector.LayoutSnapshot lowerRuLayout = buildRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -1423,17 +1476,16 @@ public final class YandexT9InputStateMachineTest {
                 0, shiftKey.centerX(), shiftKey.centerY(), 1150L);
 
         long t = 1220L;
-        for (String ch : new String[] {"П", "Р", "И"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(shiftedRuLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+        String[] priKeys = new String[] {"П", "Р", "И"};
+        String[] priExpected = new String[] {"П", "р", "и"};
+        for (int i = 0; i < priKeys.length; i++) {
+            assertFalse(tapLetterPassThrough(
+                    controller, shiftedRuLayout, editor, priKeys[i], priExpected[i], t));
             t += 70L;
         }
         assertEquals("Fast double-tap from Auto-Shift must stay single-shot, not CapsLock",
                 "При", editor.getFullText());
+        assertEquals("При", controller.getComposingWord());
         assertEquals(YandexT9InputController.CAP_MODE_FIRST_UPPER, engine.lastCapMode);
 
         // 2. Two-thumb rollover from letter onto non-printable "?123" must NOT swallow "?123"!
@@ -1458,9 +1510,11 @@ public final class YandexT9InputStateMachineTest {
                 controller.onTouchEvent(modeLayout, rollEditor,
                         YandexT9InputController.ACTION_POINTER_DOWN,
                         1, modeKey.centerX(), modeKey.centerY(), 2030L));
+        rollEditor.commitText("п", 1);
         assertEquals("п", rollEditor.getFullText());
         assertEquals("", controller.getComposingWord());
         assertTrue(ui.barHidden);
+        assertTrue(controller.isLayoutCacheDirtyForTest());
         assertFalse(controller.onTouchEvent(modeLayout, rollEditor,
                 YandexT9InputController.ACTION_POINTER_UP,
                 1, modeKey.centerX(), modeKey.centerY(), 2060L));
@@ -1494,8 +1548,7 @@ public final class YandexT9InputStateMachineTest {
         HostStripsComposingEditor editor = new HostStripsComposingEditor();
         GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -1536,10 +1589,13 @@ public final class YandexT9InputStateMachineTest {
                 0, spaceKey.centerX(), spaceKey.centerY(), 1200L));
         assertFalse(controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_MOVE,
                 0, spaceKey.centerX() + 18f, spaceKey.centerY() + 45f, 1240L));
-        assertTrue("Vertical Spacebar slip must still complete Space commit, not trackpad",
+        assertFalse("Non-autocorrect Space after swipe passes through cleanly without trackpad abort",
                 controller.onTouchEvent(shiftedRuLayout, editor, YandexT9InputController.ACTION_UP,
                         0, spaceKey.centerX() + 18f, spaceKey.centerY() + 45f, 1280L));
+        editor.commitText(" ", 1);
         assertEquals("Привет ", editor.getFullText());
+        assertEquals("Vertical Spacebar slip must still record accepted swipe word, not trackpad abort",
+                "Привет->Привет", engine.lastAcceptedRecord);
 
         // 3. Personal dict script routing: Latin word accepted on RU layout goes to "en", not "ru"
         controller.onCandidateClicked(0, "Hello", editor);
@@ -1614,8 +1670,7 @@ public final class YandexT9InputStateMachineTest {
         GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
         GboardKeyLayoutInspector.LayoutSnapshot shiftedRuLayout = buildShiftedRussianLayout();
 
-        YandexT9InputController controller = new YandexT9InputController(
-                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX);
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
         controller.onInputViewStarted(
                 new YandexT9InputController.EditorFieldInfo(
                         YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
@@ -1660,12 +1715,7 @@ public final class YandexT9InputStateMachineTest {
                 true, Collections.<String>emptyList(), false);
         long t = 1500L;
         for (String ch : new String[] {"д", "о", "м"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 60L;
         }
         assertFalse("Exact match must not display a false autocorrect pill", ui.lastWillAutocorrect);
@@ -1676,8 +1726,10 @@ public final class YandexT9InputStateMachineTest {
         assertNotNull(spaceKey);
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertFalse("Exact match Space must pass through natively",
+                controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
         t += 80L;
         assertEquals("дом ", editor.getFullText());
 
@@ -1687,12 +1739,7 @@ public final class YandexT9InputStateMachineTest {
                 Collections.singletonList(new YandexT9ProtoModels.SuggestionItem("Москва", 0, "", null)),
                 true, Collections.<String>emptyList(), false);
         for (String ch : new String[] {"м", "о", "с", "к", "в", "а"}) {
-            GboardKeyLayoutInspector.KeyInfo key = findKeyByText(ruLayout, ch);
-            assertNotNull(key);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
-                    0, key.centerX(), key.centerY(), t);
-            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                    0, key.centerX(), key.centerY(), t + 30L);
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
             t += 60L;
         }
         assertTrue("Case-only autocorrect must keep willAutocorrect=true", ui.lastWillAutocorrect);
@@ -1700,8 +1747,8 @@ public final class YandexT9InputStateMachineTest {
 
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, spaceKey.centerX(), spaceKey.centerY(), t);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
         t += 80L;
         assertEquals("дом Москва ", editor.getFullText());
 
@@ -1713,9 +1760,352 @@ public final class YandexT9InputStateMachineTest {
         controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, bsKey.centerX(), bsKey.centerY(), t);
         editor.commitText("x", 1);
-        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, bsKey.centerX(), bsKey.centerY(), t + 30L);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L));
         assertTrue("Fallback Backspace must hide stale next-word bar immediately", ui.barHidden);
+    }
+
+    @Test
+    public void testCoalescingAsyncWorkerDropsIntermediateQueriesAndCachesPerWordContext() {
+        YandexT9Diagnostics.resetForTests();
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        editor.commitText("привет ", 1);
+        ManualQueuedExecutor manualExecutor = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("оаоао", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manualExecutor, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Rapidly spam 5 taps before worker executes -> 0 JNI calls on UI thread!
+        long t = 1000L;
+        for (String ch : new String[] {"о", "а", "о", "а", "о"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 20L;
+        }
+        assertEquals("UI thread must make 0 synchronous JNI calls", 0, engine.queryCount);
+        assertEquals("UI thread must make 0 synchronous layout sync calls", 0, engine.layoutUpdateCount);
+        assertEquals("UI thread must make 0 getTextBeforeCursor calls during letter taps",
+                0, editor.textBeforeCursorCalls);
+        assertEquals("оаоао", controller.getComposingWord());
+        assertTrue("4 intermediate queries must be recorded as async drops",
+                YandexT9Diagnostics.formatSummary().contains("asyncDrops=4"));
+
+        // Drain worker queue -> layout syncs once and ONLY the latest word ("оаоао") is queried!
+        manualExecutor.runAll();
+        assertEquals(1, engine.layoutUpdateCount);
+        assertEquals("Coalescing worker must execute only the latest query", 1, engine.queryCount);
+        assertEquals(Collections.singletonList("оаоао"), engine.queriedInputs);
+        assertEquals("оаоао", ui.lastVerbatimTyped);
+        assertEquals("Word context must be fetched only once at word start",
+                1, editor.textBeforeCursorCalls);
+
+        // Additional sequential letters in the SAME word reuse cachedWordContext (0 extra Binder IPC!)
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "а", "а", t + 20L));
+        manualExecutor.runAll();
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "о", "о", t + 40L));
+        manualExecutor.runAll();
+        assertEquals("Subsequent letters in same word must reuse cached context (0 extra IPC)",
+                1, editor.textBeforeCursorCalls);
+        assertEquals(3, engine.queryCount);
+        assertEquals("оаоаоао", ui.lastVerbatimTyped);
+    }
+
+    @Test
+    public void testBoundedSpaceWaitCatchesFastAutocorrectAndTimesOutWithoutBlockingSlowWorker()
+            throws Exception {
+        ExecutorService singleWorker = Executors.newSingleThreadExecutor();
+        try {
+            // Subtest A: worker finishes within micro-wait -> Space catches autocorrect!
+            FakeEngine fastEngine = new FakeEngine("ru");
+            FakeNeurocorrect neuro = new FakeNeurocorrect();
+            FakeSettings settings = new FakeSettings();
+            FakeUi fastUi = new FakeUi();
+            FakeTextEditor fastEditor = new FakeTextEditor();
+            GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+            GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                    ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+            assertNotNull(spaceKey);
+
+            fastEngine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                    Collections.singletonList(
+                            new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                    true, Collections.<String>emptyList(), false);
+
+            final CountDownLatch fastEntered = new CountDownLatch(1);
+            final CountDownLatch fastRelease = new CountDownLatch(1);
+            fastEngine.queryEnteredLatch = fastEntered;
+            fastEngine.queryBlockLatch = fastRelease;
+
+            YandexT9InputController fastController = new YandexT9InputController(
+                    fastEngine, neuro, settings, fastUi, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                    singleWorker, 200L);
+            fastController.onInputViewStarted(
+                    new YandexT9InputController.EditorFieldInfo(
+                            YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                    false);
+
+            assertFalse(tapLetterPassThrough(fastController, ruLayout, fastEditor, "п", "п", 100L));
+            assertTrue("Worker should enter querySuggestions",
+                    fastEntered.await(2, TimeUnit.SECONDS));
+
+            // Release worker 5ms later while Space is in its bounded micro-wait
+            Thread releaser = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(5L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        fastRelease.countDown();
+                    }
+                }
+            });
+            releaser.start();
+
+            assertFalse(fastController.onTouchEvent(ruLayout, fastEditor,
+                    YandexT9InputController.ACTION_DOWN, 0, spaceKey.centerX(), spaceKey.centerY(), 150L));
+            assertTrue("Space micro-wait must catch autocorrect completed within timeout",
+                    fastController.onTouchEvent(ruLayout, fastEditor,
+                            YandexT9InputController.ACTION_UP, 0, spaceKey.centerX(), spaceKey.centerY(), 180L));
+            releaser.join(2000L);
+            assertEquals("привет ", fastEditor.getFullText());
+
+            // Subtest B: slow worker exceeds 15ms timeout -> Space returns promptly without
+            // blocking and NEVER applies a stale earlier prefix autocorrection!
+            FakeEngine slowEngine = new FakeEngine("ru");
+            FakeUi slowUi = new FakeUi();
+            FakeTextEditor slowEditor = new FakeTextEditor();
+            slowEngine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                    Collections.singletonList(
+                            new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                    true, Collections.<String>emptyList(), false);
+
+            YandexT9InputController slowController = new YandexT9InputController(
+                    slowEngine, neuro, settings, slowUi, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                    singleWorker, YandexT9InputController.FAST_SPACE_WAIT_MS);
+            slowController.onInputViewStarted(
+                    new YandexT9InputController.EditorFieldInfo(
+                            YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                    false);
+
+            // First let letter #1 ("п") finish completely with willAutocorrect=true ("привет")
+            CountDownLatch firstDone = new CountDownLatch(1);
+            slowEngine.queryCompletedLatch = firstDone;
+            assertFalse(tapLetterPassThrough(slowController, ruLayout, slowEditor, "п", "п", 200L));
+            assertTrue(firstDone.await(2, TimeUnit.SECONDS));
+
+            // Now block worker on letter #2 ("р") so Space times out at 15ms!
+            CountDownLatch slowEntered = new CountDownLatch(1);
+            CountDownLatch slowRelease = new CountDownLatch(1);
+            CountDownLatch slowCompleted = new CountDownLatch(1);
+            slowEngine.queryEnteredLatch = slowEntered;
+            slowEngine.queryBlockLatch = slowRelease;
+            slowEngine.queryCompletedLatch = slowCompleted;
+
+            assertFalse(tapLetterPassThrough(slowController, ruLayout, slowEditor, "р", "р", 260L));
+            assertTrue(slowEntered.await(2, TimeUnit.SECONDS));
+
+            long startNs = System.nanoTime();
+            assertFalse(slowController.onTouchEvent(ruLayout, slowEditor,
+                    YandexT9InputController.ACTION_DOWN, 0, spaceKey.centerX(), spaceKey.centerY(), 300L));
+            boolean spaceConsumed = slowController.onTouchEvent(ruLayout, slowEditor,
+                    YandexT9InputController.ACTION_UP, 0, spaceKey.centerX(), spaceKey.centerY(), 330L);
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+            assertFalse("Timed-out Space must pass through without applying stale prefix autocorrect",
+                    spaceConsumed);
+            assertTrue("Bounded Space wait must not stall UI thread (elapsedMs=" + elapsedMs + ")",
+                    elapsedMs < 250L);
+            slowEditor.commitText(" ", 1);
+            assertEquals("пр ", slowEditor.getFullText());
+            assertEquals("", slowController.getComposingWord());
+
+            // Unblock stale worker query -> stale completion must be discarded cleanly!
+            slowEngine.queryEnteredLatch = null;
+            slowEngine.queryBlockLatch = null;
+            slowRelease.countDown();
+            assertTrue(slowCompleted.await(2, TimeUnit.SECONDS));
+            assertEquals("", slowController.getComposingWord());
+        } finally {
+            singleWorker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSmartSpaceInterceptsWhenStockCenterWouldMutateAndPassesThroughWhenSafe() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("кек", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Case 1: stockCenter="как" differs from rawWord="кек" -> MUST intercept Space to protect "кек"
+        ui.nativeCenterCandidateText = "как";
+        long t = 100L;
+        for (String ch : new String[] {"к", "е", "к"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertTrue("Space must be intercepted when stock Gboard center candidate would mutate word",
+                controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        assertEquals("кек ", editor.getFullText());
+        assertEquals(1, ui.syntheticCancelCount);
+
+        // Case 2: stockCenter="Кек" matches rawWord="кек" ignoring case -> passes through natively!
+        ui.nativeCenterCandidateText = "Кек";
+        t += 100L;
+        for (String ch : new String[] {"к", "е", "к"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse("Case-matching stock center must pass Space through natively",
+                controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                        0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        assertEquals("кек кек ", editor.getFullText());
+        assertEquals(1, ui.syntheticCancelCount);
+    }
+
+    @Test
+    public void testColdStartLocaleWarmupRunsOffUiThreadWithoutBlockingTap() {
+        FakeEngine engine = new FakeEngine("ru");
+        engine.fastReadyLocales.clear(); // Simulate cold start: downloaded on disk, not yet opened in C++
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manualExecutor = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manualExecutor, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Tap 'п' during cold start -> passes through with 0 synchronous JNI calls!
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "п", "п", 100L));
+        assertEquals(0, engine.asyncWarmupCalls);
+        assertEquals(0, engine.layoutUpdateCount);
+        assertEquals(0, engine.queryCount);
+
+        // Worker drains in strict order: warmup -> layout sync -> suggestion query!
+        manualExecutor.runAll();
+        assertEquals(1, engine.asyncWarmupCalls);
+        assertEquals(1, engine.layoutUpdateCount);
+        assertEquals(1, engine.queryCount);
+        assertEquals("п", ui.lastVerbatimTyped);
+        assertEquals("привет", ui.lastSuggestions.get(0).text);
+    }
+
+    @Test
+    public void testQueuedColdStartWarmupsForMultipleLocalesBothCompleteAndSurviveRejectedExecution() {
+        // Subtest A: switching between two cold-start locales before worker drains warms up BOTH!
+        FakeEngine engine = new FakeEngine("ru", "en");
+        engine.fastReadyLocales.clear();
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manualExecutor = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.LayoutSnapshot enLayout = buildEnglishLayout();
+
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manualExecutor, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "п", "п", 100L));
+        assertFalse(tapLetterPassThrough(controller, enLayout, editor, "q", "q", 160L));
+        assertEquals(0, engine.asyncWarmupCalls);
+
+        manualExecutor.runAll();
+        assertEquals("Both queued cold-start locales must warm up without dropping the first",
+                Arrays.asList("ru", "en"), engine.warmedUpLocales);
+        assertTrue(engine.isLocaleReadyFast("ru"));
+        assertTrue(engine.isLocaleReadyFast("en"));
+
+        // Subtest B: RejectedExecutionException in scheduleWorkerDrain must not strand warmupInFlightLocales
+        FakeEngine retryEngine = new FakeEngine("ru");
+        retryEngine.fastReadyLocales.clear();
+        final ManualQueuedExecutor retryQueue = new ManualQueuedExecutor();
+        final boolean[] rejectAll = new boolean[] {true};
+        Executor flakyExecutor = new Executor() {
+            @Override
+            public void execute(Runnable command) {
+                if (rejectAll[0]) {
+                    throw new RejectedExecutionException("simulated queue saturation");
+                }
+                retryQueue.execute(command);
+            }
+        };
+
+        YandexT9InputController retryController = new YandexT9InputController(
+                retryEngine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                flakyExecutor, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        retryController.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // First tap hits RejectedExecutionException on scheduleWorkerDrain -> must NOT strand "ru"
+        assertFalse(tapLetterPassThrough(retryController, ruLayout, editor, "п", "п", 300L));
+        retryQueue.runAll();
+        assertFalse(retryEngine.isLocaleReadyFast("ru"));
+
+        // Second tap re-enqueues warmup for "ru" and warms up cleanly once executor accepts work
+        rejectAll[0] = false;
+        assertFalse(tapLetterPassThrough(retryController, ruLayout, editor, "р", "р", 360L));
+        retryQueue.runAll();
+        assertTrue("Locale warmup must recover after executor rejection",
+                retryEngine.isLocaleReadyFast("ru"));
+        assertEquals(Collections.singletonList("ru"), retryEngine.warmedUpLocales);
     }
 
     // ---- Test Helpers ----
@@ -1830,13 +2220,15 @@ public final class YandexT9InputStateMachineTest {
         private String composing = "";
         int batchEditCount;
         int activeBatchDepth;
+        int textBeforeCursorCalls;
 
-        String getFullText() {
+        synchronized String getFullText() {
             return committed.toString() + composing;
         }
 
         @Override
-        public CharSequence getTextBeforeCursor(int n) {
+        public synchronized CharSequence getTextBeforeCursor(int n) {
+            textBeforeCursorCalls++;
             String full = getFullText();
             if (n <= 0 || full.isEmpty()) {
                 return "";
@@ -1846,13 +2238,13 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+        public synchronized boolean setComposingText(CharSequence text, int newCursorPosition) {
             composing = text != null ? text.toString() : "";
             return true;
         }
 
         @Override
-        public boolean commitText(CharSequence text, int newCursorPosition) {
+        public synchronized boolean commitText(CharSequence text, int newCursorPosition) {
             composing = "";
             if (text != null) {
                 committed.append(text);
@@ -1861,14 +2253,14 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public boolean finishComposingText() {
+        public synchronized boolean finishComposingText() {
             committed.append(composing);
             composing = "";
             return true;
         }
 
         @Override
-        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+        public synchronized boolean deleteSurroundingText(int beforeLength, int afterLength) {
             finishComposingText();
             int toDelete = Math.min(beforeLength, committed.length());
             committed.delete(committed.length() - toDelete, committed.length());
@@ -1876,13 +2268,13 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public void beginBatchEdit() {
+        public synchronized void beginBatchEdit() {
             batchEditCount++;
             activeBatchDepth++;
         }
 
         @Override
-        public void endBatchEdit() {
+        public synchronized void endBatchEdit() {
             activeBatchDepth--;
         }
     }
@@ -1944,10 +2336,36 @@ public final class YandexT9InputStateMachineTest {
         }
     }
 
+    private static final class ManualQueuedExecutor implements Executor {
+        private final ArrayDeque<Runnable> queue = new ArrayDeque<>();
+
+        @Override
+        public synchronized void execute(Runnable command) {
+            queue.addLast(command);
+        }
+
+        void runAll() {
+            while (true) {
+                Runnable next;
+                synchronized (this) {
+                    next = queue.pollFirst();
+                }
+                if (next == null) {
+                    return;
+                }
+                next.run();
+            }
+        }
+    }
+
     private static final class FakeEngine implements YandexT9InputController.EnginePort {
         private final Set<String> loadedLocales = new HashSet<>();
-        YandexT9ProtoModels.SuggestionsResult nextQueryResult =
+        final Set<String> fastReadyLocales = new HashSet<>();
+        volatile YandexT9ProtoModels.SuggestionsResult nextQueryResult =
                 YandexT9ProtoModels.SuggestionsResult.empty();
+        final List<String> queriedInputs = Collections.synchronizedList(new ArrayList<String>());
+        final List<String> warmedUpLocales = Collections.synchronizedList(new ArrayList<String>());
+        int asyncWarmupCalls;
         int layoutUpdateCount;
         int queryCount;
         boolean lastQueryWasSwipe;
@@ -1956,19 +2374,39 @@ public final class YandexT9InputStateMachineTest {
         boolean lastAutocorrectEnabled = true;
         String lastAcceptedRecord = "";
         String lastAcceptedLocale = "";
+        volatile CountDownLatch queryEnteredLatch;
+        volatile CountDownLatch queryBlockLatch;
+        volatile CountDownLatch queryCompletedLatch;
 
         FakeEngine(String... locales) {
             loadedLocales.addAll(Arrays.asList(locales));
+            fastReadyLocales.addAll(Arrays.asList(locales));
         }
 
         @Override
-        public boolean ensureLoadedForLocale(String locale) {
-            return loadedLocales.contains(locale);
+        public synchronized boolean ensureLoadedForLocale(String locale) {
+            if (loadedLocales.contains(locale)) {
+                fastReadyLocales.add(locale);
+                return true;
+            }
+            return false;
         }
 
         @Override
-        public void updateKeyboardLayout(String locale, String layoutId, int width, int height,
-                int mostCommonKeyWidth, int mostCommonKeyHeight,
+        public synchronized boolean isLocaleReadyFast(String locale) {
+            return fastReadyLocales.contains(locale);
+        }
+
+        @Override
+        public synchronized void ensureLoadedForLocaleAsync(String locale) {
+            asyncWarmupCalls++;
+            warmedUpLocales.add(locale);
+            ensureLoadedForLocale(locale);
+        }
+
+        @Override
+        public synchronized void updateKeyboardLayout(String locale, String layoutId,
+                int width, int height, int mostCommonKeyWidth, int mostCommonKeyHeight,
                 List<YandexT9ProtoModels.KeyRect> keys) {
             layoutUpdateCount++;
         }
@@ -1979,17 +2417,37 @@ public final class YandexT9InputStateMachineTest {
                 List<String> prevWords, boolean startOfSentence, String fullContext,
                 String packageName, boolean isSwipe,
                 int capitalizationMode, boolean autocorrectEnabled) {
-            queryCount++;
-            lastQueryWasSwipe = isSwipe;
-            lastQueryPointCount = points != null ? points.size() : 0;
-            lastCapMode = capitalizationMode;
-            lastAutocorrectEnabled = autocorrectEnabled;
-            return nextQueryResult;
+            CountDownLatch entered = queryEnteredLatch;
+            CountDownLatch block = queryBlockLatch;
+            CountDownLatch completed = queryCompletedLatch;
+            if (entered != null) {
+                entered.countDown();
+            }
+            if (block != null) {
+                try {
+                    block.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            synchronized (this) {
+                queryCount++;
+                queriedInputs.add(typedInput != null ? typedInput : "");
+                lastQueryWasSwipe = isSwipe;
+                lastQueryPointCount = points != null ? points.size() : 0;
+                lastCapMode = capitalizationMode;
+                lastAutocorrectEnabled = autocorrectEnabled;
+            }
+            YandexT9ProtoModels.SuggestionsResult result = nextQueryResult;
+            if (completed != null) {
+                completed.countDown();
+            }
+            return result;
         }
 
         @Override
-        public void recordAcceptedWord(String locale, String typedWord, String acceptedWord,
-                String prevWord, boolean isSwipe) {
+        public synchronized void recordAcceptedWord(String locale, String typedWord,
+                String acceptedWord, String prevWord, boolean isSwipe) {
             lastAcceptedLocale = locale != null ? locale : "";
             lastAcceptedRecord = typedWord + "->" + acceptedWord;
         }
@@ -2072,16 +2530,18 @@ public final class YandexT9InputStateMachineTest {
         long lastSyntheticCancelDownTimeMs;
         int swipeTrailUpdateCount;
         int swipeTrailClearCount;
+        int runOnUiThreadCount;
         boolean setupBannerShown;
         boolean barHidden;
         boolean lastWillAutocorrect;
         String lastVerbatimTyped = "";
         String lastNeuroOriginal;
         String lastNeuroCorrected;
+        String nativeCenterCandidateText;
         List<YandexT9ProtoModels.SuggestionItem> lastSuggestions = Collections.emptyList();
 
         @Override
-        public void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
+        public synchronized void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
                 String verbatimTyped, boolean willAutocorrect,
                 String neuroOriginal, String neuroCorrected) {
             barHidden = false;
@@ -2093,23 +2553,23 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public void showSetupBanner() {
+        public synchronized void showSetupBanner() {
             barHidden = false;
             setupBannerShown = true;
         }
 
         @Override
-        public void hideBar() {
+        public synchronized void hideBar() {
             barHidden = true;
         }
 
         @Override
-        public void updateSwipeTrail(List<YandexT9ProtoModels.TouchPoint> points) {
+        public synchronized void updateSwipeTrail(List<YandexT9ProtoModels.TouchPoint> points) {
             swipeTrailUpdateCount++;
         }
 
         @Override
-        public void clearSwipeTrail() {
+        public synchronized void clearSwipeTrail() {
             swipeTrailClearCount++;
         }
 
@@ -2118,9 +2578,24 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
-        public void dispatchSyntheticCancel(long gestureDownTimeMs) {
+        public synchronized void dispatchSyntheticCancel(long gestureDownTimeMs) {
             syntheticCancelCount++;
             lastSyntheticCancelDownTimeMs = gestureDownTimeMs;
+        }
+
+        @Override
+        public synchronized String getNativeCenterCandidateText() {
+            return nativeCenterCandidateText;
+        }
+
+        @Override
+        public void runOnUiThread(Runnable action) {
+            synchronized (this) {
+                runOnUiThreadCount++;
+            }
+            if (action != null) {
+                action.run();
+            }
         }
     }
 

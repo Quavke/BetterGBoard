@@ -37,6 +37,7 @@ public final class YandexT9Diagnostics {
     private static final AtomicInteger headerTouchSeenCount = new AtomicInteger();
     private static final AtomicInteger touchConsumedCount = new AtomicInteger();
     private static final AtomicInteger suggestionsQueryCount = new AtomicInteger();
+    private static final AtomicInteger asyncDropCount = new AtomicInteger();
     private static final AtomicInteger errorCount = new AtomicInteger();
 
     private static volatile boolean hasStartInputView;
@@ -78,6 +79,11 @@ public final class YandexT9Diagnostics {
     private static volatile int lastSuggestCount;
     private static volatile boolean lastSuggestWillAutocorrect;
     private static volatile boolean lastSuggestIsSwipe;
+
+    private static volatile boolean hasNativeCards;
+    private static volatile int lastNativeCardCount;
+    private static volatile String lastNativeCardTier = "";
+    private static volatile String lastNativeCardTexts = "";
 
     private static volatile String lastErrorStage = "";
     private static volatile String lastErrorDetail = "";
@@ -201,6 +207,17 @@ public final class YandexT9Diagnostics {
         hasSuggestions = true;
     }
 
+    public static void recordNativeCards(int cardCount, String tier, String textsSummary) {
+        lastNativeCardCount = Math.max(0, cardCount);
+        lastNativeCardTier = sanitize(tier, 32);
+        lastNativeCardTexts = sanitize(textsSummary, MAX_DETAIL_LEN);
+        hasNativeCards = true;
+    }
+
+    public static void recordAsyncDrop() {
+        asyncDropCount.incrementAndGet();
+    }
+
     public static void recordError(String stage, Throwable error) {
         errorCount.incrementAndGet();
         lastErrorStage = sanitize(stage, 64);
@@ -216,6 +233,7 @@ public final class YandexT9Diagnostics {
         headerTouchSeenCount.set(0);
         touchConsumedCount.set(0);
         suggestionsQueryCount.set(0);
+        asyncDropCount.set(0);
         errorCount.set(0);
 
         hasStartInputView = false;
@@ -256,6 +274,11 @@ public final class YandexT9Diagnostics {
         lastSuggestCount = 0;
         lastSuggestWillAutocorrect = false;
         lastSuggestIsSwipe = false;
+
+        hasNativeCards = false;
+        lastNativeCardCount = 0;
+        lastNativeCardTier = "";
+        lastNativeCardTexts = "";
 
         lastErrorStage = "";
         lastErrorDetail = "";
@@ -340,9 +363,23 @@ public final class YandexT9Diagnostics {
                     .append(" q=\"").append(lastSuggestQuery).append('"')
                     .append(" count=").append(lastSuggestCount)
                     .append(" ac=").append(lastSuggestWillAutocorrect)
-                    .append("]\n");
+                    .append("] asyncDrops=").append(asyncDropCount.get())
+                    .append('\n');
         } else {
-            sb.append("Suggest: queries=").append(suggestionsQueryCount.get()).append('\n');
+            sb.append("Suggest: queries=").append(suggestionsQueryCount.get())
+                    .append(" asyncDrops=").append(asyncDropCount.get())
+                    .append('\n');
+        }
+
+        if (hasNativeCards) {
+            sb.append("NativeCards: count=").append(lastNativeCardCount)
+                    .append(" tier=").append(lastNativeCardTier.isEmpty() ? "?" : lastNativeCardTier);
+            if (!lastNativeCardTexts.isEmpty()) {
+                sb.append(" texts=[").append(lastNativeCardTexts).append(']');
+            }
+            sb.append('\n');
+        } else {
+            sb.append("NativeCards: none\n");
         }
 
         if (errorCount.get() > 0) {

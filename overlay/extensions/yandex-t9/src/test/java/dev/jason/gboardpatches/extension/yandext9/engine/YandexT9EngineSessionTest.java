@@ -701,6 +701,9 @@ public class YandexT9EngineSessionTest {
         YandexT9Diagnostics.recordDictOpen("ru", 101L, 123456L, "");
         YandexT9Diagnostics.recordProximity("ru", 501L, 32);
         YandexT9Diagnostics.recordSuggestions("ru", "привкт", 3, true, false);
+        YandexT9Diagnostics.recordAsyncDrop();
+        YandexT9Diagnostics.recordAsyncDrop();
+        YandexT9Diagnostics.recordNativeCards(3, "for-candidate-key", "При | Привет | Пришлите");
         YandexT9Diagnostics.recordFinishInputView();
         YandexT9Diagnostics.recordWindowHidden();
         YandexT9Diagnostics.recordError("dictOpen:ru", new IllegalStateException("bad header"));
@@ -715,13 +718,89 @@ public class YandexT9EngineSessionTest {
         assertTrue(summary.contains("Dicts: ru(handle=101 bytes=123456)"));
         assertTrue(summary.contains("Proximity: ru(handle=501 keys=32)"));
         assertTrue(summary.contains("Suggest: queries=1 last=[ru swipe=false q=\"привкт\" count=3 ac=true]"));
+        assertTrue(summary.contains("asyncDrops=2"));
+        assertTrue(summary.contains("NativeCards: count=3 tier=for-candidate-key texts=[При | Привет | Пришлите]"));
         assertTrue(summary.contains("LastError: count=1 stage=dictOpen:ru msg=IllegalStateException: bad header"));
 
         YandexT9Diagnostics.resetForTests();
         String afterReset = YandexT9Diagnostics.formatSummary();
         assertTrue(afterReset.contains("Hooks: start=0"));
         assertTrue(afterReset.contains("Dicts: none"));
+        assertTrue(afterReset.contains("asyncDrops=0"));
+        assertTrue(afterReset.contains("NativeCards: none"));
         assertTrue(afterReset.contains("LastError: none"));
+    }
+
+    @Test
+    public void bypassesNativeFuzzySearchAbove24CharsAndExposesLockFreeReadiness() throws Exception {
+        assertEquals(24, YandexT9Engine.MAX_FUZZY_QUERY_LENGTH);
+
+        TestFixture fixture = createFixture(true, true, true);
+        FakeNativeOps fakeOps = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+
+        // Before load: lock-free checks must report false without touching JNI
+        assertFalse(engine.isNativeLoadedFast());
+        assertFalse(engine.isLocaleReadyFast("ru"));
+        assertEquals(0, fakeOps.loadLibraryCalls);
+
+        // Async warm-up opens Russian + companion English and flips lock-free flags
+        engine.ensureLoadedForLocaleAsync("ru_RU");
+        assertTrue(engine.isNativeLoadedFast());
+        assertTrue(engine.isLocaleReadyFast("ru"));
+        assertTrue(engine.isLocaleReadyFast("ru_RU"));
+        assertTrue(engine.isLocaleReadyFast("en"));
+        assertFalse(engine.isLocaleReadyFast("fr"));
+
+        // Exact boundary (24 chars) still runs normal native query
+        fakeOps.nextSuggestionsResponse = YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
+                                "boundary", 1, "main", null)),
+                        false, null, false
+                )
+        );
+        String exact24 = "оаоаоаоаоаоаоаоаоаоаоаоа";
+        assertEquals(24, exact24.length());
+        int callsBefore24 = fakeOps.suggestionsCalls;
+        YandexT9ProtoModels.SuggestionsResult res24 = engine.querySuggestions(
+                "ru", exact24, Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false
+        );
+        assertTrue("24-char query should still invoke native engine",
+                fakeOps.suggestionsCalls > callsBefore24);
+        assertEquals("boundary", res24.suggestions.get(0).text);
+
+        // >24-char gibberish spam (25 and 48 chars) MUST skip C++ JNI & cross-layout completely!
+        String spam25 = exact24 + "о";
+        String spam48 = exact24 + exact24;
+        int callsBeforeSpam = fakeOps.suggestionsCalls;
+
+        YandexT9ProtoModels.SuggestionsResult res25 = engine.querySuggestions(
+                "ru", spam25, Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false
+        );
+        assertEquals("25-char non-swipe query must make 0 native getSuggestions calls",
+                callsBeforeSpam, fakeOps.suggestionsCalls);
+        assertFalse(res25.willAutocorrect);
+        assertEquals(1, res25.suggestions.size());
+        assertEquals(spam25, res25.suggestions.get(0).text);
+
+        YandexT9ProtoModels.SuggestionsResult res48 = engine.querySuggestions(
+                "ru", spam48, Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                Collections.<String>emptyList(), false, "", "org.telegram.messenger", false
+        );
+        assertEquals("48-char non-swipe spam must make 0 native getSuggestions calls",
+                callsBeforeSpam, fakeOps.suggestionsCalls);
+        assertFalse(res48.willAutocorrect);
+        assertEquals(1, res48.suggestions.size());
+        assertEquals(spam48, res48.suggestions.get(0).text);
+
+        // release() clears openedLocalesFast so lock-free check stops reporting ready
+        engine.release();
+        assertFalse(engine.isLocaleReadyFast("ru"));
+        assertFalse(engine.isLocaleReadyFast("en"));
+        assertTrue(engine.isNativeLoadedFast());
     }
 
     private TestFixture createFixture(boolean hasRu, boolean hasEn, boolean hasMultiAutocc)

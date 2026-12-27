@@ -44,6 +44,11 @@ RUNTIME_CALL_ENTRIES: list[tuple[str, str]] = [
         "Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;"
         "->interceptSoftKeyboardTouch(Landroid/view/View;Landroid/view/MotionEvent;)Z",
     ),
+    (
+        "YANDEX_T9_RUNTIME_INTERCEPT_HEADER_TOUCH",
+        "Ldev/jason/gboardpatches/extension/yandext9/GboardYandexT9LifecycleRuntime;"
+        "->interceptHeaderTouch(Landroid/view/View;Landroid/view/MotionEvent;)Z",
+    ),
 ]
 
 REQUIRED_BINDINGS: list[str] = [
@@ -53,6 +58,7 @@ REQUIRED_BINDINGS: list[str] = [
     "calculator_selection",
     "clipboard_select_all_touch",
     "editing_ap_onfinishinputview",
+    "swipe_dismiss_header_dispatch",
 ]
 
 CANONICAL_FEATURE_KT_FILES: list[str] = [

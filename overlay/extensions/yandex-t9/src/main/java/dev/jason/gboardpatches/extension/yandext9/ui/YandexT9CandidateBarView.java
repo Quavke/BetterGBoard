@@ -16,7 +16,6 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
@@ -44,16 +43,21 @@ import dev.jason.gboardpatches.extension.yandext9.diagnostics.YandexT9Diagnostic
 import dev.jason.gboardpatches.extension.yandext9.engine.YandexT9ProtoModels;
 
 /**
- * Native Gboard 18.8.3 docked candidate strip, Proofread/Neurocorrect strip, first-run setup
- * banner, and tapered swipe trail overlay rendered inside Gboard's {@code InputView}
- * {@link FrameLayout}.
+ * Transparent header-docked strip for rare Yandex T9 banners (first-run dictionary Setup and
+ * optional Proofread/Neurocorrect) plus the tapered swipe-typing trail overlay inside Gboard's
+ * {@code InputView} {@link FrameLayout}.
+ *
+ * <p>Word predictions are NEVER rendered as an overlay here — they are injected directly into
+ * Gboard's real original candidate cards by {@link GboardNativeCandidateBridge}.
+ *
+ * <p>When docked over {@code keyboard_header_view_holder}, the banner container uses
+ * {@code background = null} (100% transparent over Frosted Glass) while temporarily hiding only
+ * middle toolbar children via {@link GboardNativeCandidateBridge#suppressMiddleToolbarViews(View)}.
  */
 public final class YandexT9CandidateBarView {
     private static final String TAG = "YandexT9CandidateBar";
     public static final String BAR_TAG = "gboard-patches-yandex-t9-bar";
     public static final String SWIPE_TRAIL_TAG = "gboard-patches-yandex-t9-swipe-trail";
-
-    private static final String HEADER_HOLDER_RES_NAME = "keyboard_header_view_holder";
 
     private static final int DEFAULT_BAR_HEIGHT_DP = 44;
     private static final int MIN_BAR_HEIGHT_DP = 36;
@@ -62,7 +66,6 @@ public final class YandexT9CandidateBarView {
     private static final int MIN_BODY_SOFT_KEYBOARD_HEIGHT_DP = 88;
     private static final int PILL_HEIGHT_DP = 32;
     private static final int PILL_RADIUS_DP = 16;
-    private static final int FLAT_RIPPLE_RADIUS_DP = 8;
 
     private static final int MAX_TRAIL_POINTS = 28;
     private static final int TRAIL_WINDOW_MS = 260;
@@ -71,19 +74,15 @@ public final class YandexT9CandidateBarView {
 
     private static final Typeface TYPEFACE_MEDIUM =
             Typeface.create("sans-serif-medium", Typeface.NORMAL);
-    private static final Typeface TYPEFACE_REGULAR =
-            Typeface.create("sans-serif", Typeface.NORMAL);
 
-    private static volatile int cachedHeaderHolderId = View.NO_ID;
     private static volatile ThemeTokensCache cachedThemeTokens;
+    private static volatile PlacementCache cachedPlacement;
     private static volatile int lastSampledTrailColor = 0;
 
     private YandexT9CandidateBarView() {
     }
 
     public interface Listener {
-        void onCandidateClicked(int index, String text);
-
         void onNeurocorrectClicked(String originalSentence, String correctedSentence);
 
         void onNeurocorrectDismissed();
@@ -151,23 +150,23 @@ public final class YandexT9CandidateBarView {
         return null;
     }
 
-    public static Handle showCandidates(
+    /**
+     * Displays the transparent Proofread/Neurocorrect suggestion pill docked over Gboard's header
+     * strip, suppressing only middle toolbar icons while keeping {@code [⊞]}, {@code [🎙]}, and
+     * Frosted Glass untouched.
+     */
+    public static Handle showNeurocorrect(
             Placement placement,
-            List<YandexT9ProtoModels.SuggestionItem> suggestions,
-            String verbatimTyped,
-            boolean willAutocorrect,
-            String neuroOriginal,
-            String neuroCorrected,
+            String originalSentence,
+            String correctedSentence,
             Listener listener) {
         if (placement == null || placement.host == null || !placement.host.isAttachedToWindow()) {
             return null;
         }
-        boolean hasNeuro = neuroOriginal != null && !neuroOriginal.isEmpty()
-                && neuroCorrected != null && !neuroCorrected.isEmpty()
-                && !neuroOriginal.equals(neuroCorrected);
-
-        List<SlotEntry> distinctEntries = collectDistinctSuggestions(suggestions);
-        if (!hasNeuro && distinctEntries.isEmpty()) {
+        boolean hasNeuro = originalSentence != null && !originalSentence.isEmpty()
+                && correctedSentence != null && !correctedSentence.isEmpty()
+                && !originalSentence.equals(correctedSentence);
+        if (!hasNeuro) {
             hideFrom(placement.host);
             return null;
         }
@@ -176,16 +175,22 @@ public final class YandexT9CandidateBarView {
         ThemeTokens tokens = resolveThemeTokens(
                 host, placement.headerHolder, placement.activeSoftKeyboardView, false);
         CandidateBarRoot root = getOrAttachRoot(host, placement, tokens);
-        root.bindCandidates(
-                distinctEntries, verbatimTyped, willAutocorrect,
-                hasNeuro ? neuroOriginal : null,
-                hasNeuro ? neuroCorrected : null,
-                tokens, placement.height, listener);
+        root.bindNeurocorrect(originalSentence, correctedSentence, tokens, listener);
+        if (placement.headerHolder != null) {
+            GboardNativeCandidateBridge.suppressMiddleToolbarViews(placement.headerHolder);
+        } else {
+            GboardNativeCandidateBridge.restoreMiddleToolbarViews();
+        }
         root.setVisibility(View.VISIBLE);
         bringToFrontIfNeeded(host, root);
         return new Handle(root);
     }
 
+    /**
+     * Displays the transparent first-run Setup banner docked over Gboard's header strip,
+     * suppressing only middle toolbar icons while keeping {@code [⊞]}, {@code [🎙]}, and Frosted
+     * Glass untouched.
+     */
     public static Handle showSetupBanner(Placement placement, Listener listener) {
         if (placement == null || placement.host == null || !placement.host.isAttachedToWindow()) {
             return null;
@@ -195,16 +200,22 @@ public final class YandexT9CandidateBarView {
                 host, placement.headerHolder, placement.activeSoftKeyboardView, false);
         CandidateBarRoot root = getOrAttachRoot(host, placement, tokens);
         root.bindSetupBanner(tokens, listener);
+        if (placement.headerHolder != null) {
+            GboardNativeCandidateBridge.suppressMiddleToolbarViews(placement.headerHolder);
+        } else {
+            GboardNativeCandidateBridge.restoreMiddleToolbarViews();
+        }
         root.setVisibility(View.VISIBLE);
         bringToFrontIfNeeded(host, root);
         return new Handle(root);
     }
 
     /**
-     * Hides the persistent candidate bar in place without detaching it, preventing per-keystroke
-     * view thrash while immediately revealing Gboard's underlying header bar.
+     * Hides the persistent banner container in place without detaching it and immediately restores
+     * any suppressed middle toolbar icons inside Gboard's header.
      */
     public static void hideFrom(FrameLayout host) {
+        GboardNativeCandidateBridge.restoreMiddleToolbarViews();
         if (host == null) {
             return;
         }
@@ -217,10 +228,12 @@ public final class YandexT9CandidateBarView {
     }
 
     /**
-     * Detaches the persistent candidate bar and removes all header layout observers. Call on
-     * {@code onFinishInputView} / {@code onInputWindowHidden} or host changes.
+     * Detaches the banner container, removes all header layout observers, and immediately restores
+     * any suppressed middle toolbar icons. Call on {@code onFinishInputView} /
+     * {@code onInputWindowHidden} or host changes.
      */
     public static void removeFrom(FrameLayout host) {
+        GboardNativeCandidateBridge.restoreMiddleToolbarViews();
         if (host == null) {
             return;
         }
@@ -236,8 +249,8 @@ public final class YandexT9CandidateBarView {
     }
 
     /**
-     * Invalidates cached theme tokens and re-synchronizes geometry and colors on an attached
-     * bar (used by the 120ms post-start re-sync and header layout changes).
+     * Invalidates cached theme tokens and placement geometry, and re-synchronizes colors/bounds
+     * ONLY when a Setup or Neurocorrect banner is currently attached and visible.
      */
     public static void refreshThemeAndLayout(FrameLayout host, View activeSoftKeyboardView) {
         invalidateThemeCache();
@@ -245,22 +258,26 @@ public final class YandexT9CandidateBarView {
             return;
         }
         CandidateBarRoot existing = findExistingRoot(host);
+        if (existing == null || existing.getParent() != host
+                || existing.getVisibility() != View.VISIBLE) {
+            return;
+        }
         Placement placement = resolvePlacement(host, activeSoftKeyboardView);
         if (placement == null) {
             return;
         }
         ThemeTokens tokens = resolveThemeTokens(
                 host, placement.headerHolder, placement.activeSoftKeyboardView, true);
-        if (existing != null && existing.getParent() == host) {
-            existing.applyPlacementAndTheme(placement, tokens);
-            if (existing.getVisibility() == View.VISIBLE) {
-                existing.reapplyActiveModeStyling(tokens, placement.height);
-            }
+        existing.applyPlacementAndTheme(placement, tokens);
+        existing.reapplyActiveModeStyling(tokens);
+        if (placement.headerHolder != null) {
+            GboardNativeCandidateBridge.suppressMiddleToolbarViews(placement.headerHolder);
         }
     }
 
     public static void invalidateThemeCache() {
         cachedThemeTokens = null;
+        cachedPlacement = null;
         lastSampledTrailColor = 0;
     }
 
@@ -323,7 +340,7 @@ public final class YandexT9CandidateBarView {
     }
 
     // -------------------------------------------------------------------------
-    // Persistent bar management & placement
+    // Persistent banner management & cached placement
     // -------------------------------------------------------------------------
 
     private static CandidateBarRoot getOrAttachRoot(
@@ -374,12 +391,32 @@ public final class YandexT9CandidateBarView {
 
     private static Placement buildHeaderPlacement(
             FrameLayout host, int[] hostLoc, View headerHolder, View bodySoftKeyboard) {
-        Context context = host.getContext();
         int[] headerLoc = new int[2];
         headerHolder.getLocationOnScreen(headerLoc);
 
         int rawHeaderWidth = headerHolder.getWidth();
         int rawHeaderHeight = headerHolder.getHeight();
+        int hostIdentity = System.identityHashCode(host);
+        int headerIdentity = System.identityHashCode(headerHolder);
+
+        PlacementCache cache = cachedPlacement;
+        if (cache != null
+                && cache.hostIdentity == hostIdentity
+                && cache.hostWidth == host.getWidth()
+                && cache.hostHeight == host.getHeight()
+                && cache.hostScreenX == hostLoc[0]
+                && cache.hostScreenY == hostLoc[1]
+                && cache.headerIdentity == headerIdentity
+                && cache.headerWidth == rawHeaderWidth
+                && cache.headerHeight == rawHeaderHeight
+                && cache.headerScreenX == headerLoc[0]
+                && cache.headerScreenY == headerLoc[1]) {
+            return new Placement(
+                    host, headerHolder, bodySoftKeyboard,
+                    cache.leftMargin, cache.topMargin, cache.width, cache.height, cache.elevation);
+        }
+
+        Context context = host.getContext();
         int height = rawHeaderHeight > 0
                 ? clamp(rawHeaderHeight, dp(context, MIN_BAR_HEIGHT_DP), dp(context, MAX_BAR_HEIGHT_DP))
                 : dp(context, DEFAULT_BAR_HEIGHT_DP);
@@ -408,6 +445,10 @@ public final class YandexT9CandidateBarView {
             width = maxHostWidth;
         }
         float elevation = maxAncestorElevation(headerHolder, host);
+        cachedPlacement = new PlacementCache(
+                hostIdentity, host.getWidth(), host.getHeight(), hostLoc[0], hostLoc[1],
+                headerIdentity, rawHeaderWidth, rawHeaderHeight, headerLoc[0], headerLoc[1],
+                leftMargin, topMargin, width, height, elevation);
         return new Placement(
                 host, headerHolder, bodySoftKeyboard, leftMargin, topMargin, width, height, elevation);
     }
@@ -436,70 +477,7 @@ public final class YandexT9CandidateBarView {
     }
 
     private static View findHeaderHolder(FrameLayout host) {
-        if (host == null) {
-            return null;
-        }
-        int cachedId = cachedHeaderHolderId;
-        if (cachedId != View.NO_ID) {
-            View fast = host.findViewById(cachedId);
-            if (isHeaderHolderView(fast)) {
-                return fast;
-            }
-        }
-        View found = findHeaderHolderRecursive(host, 0);
-        if (found != null) {
-            return found;
-        }
-        View rootView = host.getRootView();
-        if (rootView != null && rootView != host) {
-            View inputArea = rootView.findViewById(android.R.id.inputArea);
-            if (inputArea != null && inputArea != host) {
-                if (cachedId != View.NO_ID) {
-                    View fastArea = inputArea.findViewById(cachedId);
-                    if (isHeaderHolderView(fastArea)) {
-                        return fastArea;
-                    }
-                }
-                return findHeaderHolderRecursive(inputArea, 0);
-            }
-        }
-        return null;
-    }
-
-    private static View findHeaderHolderRecursive(View current, int depth) {
-        if (current == null || depth > 16 || current.getVisibility() != View.VISIBLE
-                || !current.isAttachedToWindow()) {
-            return null;
-        }
-        Object tag = current.getTag();
-        if (BAR_TAG.equals(tag) || SWIPE_TRAIL_TAG.equals(tag)) {
-            return null;
-        }
-        if (isHeaderHolderView(current)) {
-            int id = current.getId();
-            if (id != View.NO_ID) {
-                cachedHeaderHolderId = id;
-            }
-            return current;
-        }
-        if (current instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) current;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                View found = findHeaderHolderRecursive(group.getChildAt(i), depth + 1);
-                if (found != null) {
-                    return found;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static boolean isHeaderHolderView(View view) {
-        if (view == null || !view.isAttachedToWindow() || view.getVisibility() != View.VISIBLE
-                || view.getWidth() <= 0 || view.getHeight() <= 0) {
-            return false;
-        }
-        return HEADER_HOLDER_RES_NAME.equals(safeResourceEntryName(view));
+        return GboardNativeCandidateBridge.resolveHeaderHolder(host);
     }
 
     private static float maxAncestorElevation(View target, View stopAt) {
@@ -561,7 +539,6 @@ public final class YandexT9CandidateBarView {
         }
         HeaderIconInfo chosenLeft = leftExplicit != null ? leftExplicit : leftPrimary;
         if (chosenLeft != null && !chosenLeft.isImageView) {
-            // Prefer tighter inner ImageView glyph bounds inside the same button container.
             for (int i = 0; i < icons.size(); i++) {
                 HeaderIconInfo info = icons.get(i);
                 if (info.isImageView
@@ -812,7 +789,7 @@ public final class YandexT9CandidateBarView {
     }
 
     // -------------------------------------------------------------------------
-    // Live Gboard Theme Sampling
+    // Live Gboard Theme Sampling (for Neurocorrect / Setup pill & Swipe Trail)
     // -------------------------------------------------------------------------
 
     private static ThemeTokens resolveThemeTokens(
@@ -831,15 +808,9 @@ public final class YandexT9CandidateBarView {
                 && cache.headerWidth == headerWidth) {
             return cache.tokens;
         }
-        SurfaceSample surface = sampleSurfaceColor(context, host, headerHolder, softKeyboardView);
-        Drawable clonedSurface = resolveClonedSurfaceDrawable(
-                surface.headerDrawable, surface.headerOpaque,
-                context != null ? context.getResources() : null);
-
-        int surfaceColor = surface.surfaceColor;
+        int surfaceColor = sampleSurfaceColor(context, host, headerHolder, softKeyboardView);
         boolean isDarkSurface = relativeLuminance(surfaceColor) < 0.35f;
 
-        // Primary text: sample letter-key label TextView with WCAG >= 4.5 contrast guard.
         Integer sampledLabelColor = sampleLetterKeyTextColor(softKeyboardView, surfaceColor);
         int defaultPrimary = isDarkSurface ? 0xFFF1F3F4 : 0xFF1F1F1F;
         int primaryText = (sampledLabelColor != null
@@ -847,14 +818,12 @@ public final class YandexT9CandidateBarView {
                 ? sampledLabelColor
                 : defaultPrimary;
 
-        // Secondary text: sample header icon tint with WCAG >= 3.0 contrast guard.
         Integer sampledIconTint = sampleHeaderIconTint(headerHolder, surfaceColor);
         int secondaryText = (sampledIconTint != null
                 && contrastRatio(sampledIconTint, surfaceColor) >= 3.0f)
                 ? sampledIconTint
                 : withAlpha(primaryText, 0xB8);
 
-        // Live Accent & borderless tonal pill.
         Integer actionKeyFill = sampleActionKeyFillColor(softKeyboardView, surfaceColor);
         int baseAccent;
         if (actionKeyFill != null) {
@@ -872,7 +841,6 @@ public final class YandexT9CandidateBarView {
         if (actionKeyFill != null) {
             float fillVsSurfaceContrast = contrastRatio(actionKeyFill, surfaceColor);
             if (fillVsSurfaceContrast >= 1.25f && fillVsSurfaceContrast <= 3.5f) {
-                // Muted tonal Enter key (e.g. slate #3B4659 on #1B1C1E): blend closely for native look.
                 tonalPillBg = blendRgb(surfaceColor, actionKeyFill, 0.70f);
             } else {
                 tonalPillBg = blendRgb(surfaceColor, actionKeyFill, isDarkSurface ? 0.28f : 0.16f);
@@ -882,7 +850,6 @@ public final class YandexT9CandidateBarView {
         } else {
             tonalPillBg = isDarkSurface ? 0xFF2A3444 : 0xFFD3E3FD;
         }
-        // Guarantee tonal pill is visibly distinct from surfaceColor.
         if (contrastRatio(tonalPillBg, surfaceColor) < 1.15f) {
             tonalPillBg = blendRgb(surfaceColor, isDarkSurface ? 0xFFFFFFFF : 0xFF000000,
                     isDarkSurface ? 0.14f : 0.10f);
@@ -892,21 +859,16 @@ public final class YandexT9CandidateBarView {
                 ? primaryText
                 : (relativeLuminance(tonalPillBg) < 0.35f ? 0xFFF1F3F4 : 0xFF041E49);
 
-        // Vivid accent for sparkle icon and swipe trail (boosted so never muddy on dark/light).
         int vividAccent = ensureVividAccent(context, baseAccent, surfaceColor, isDarkSurface);
-
-        int dividerColor = withAlpha(primaryText, isDarkSurface ? 0x26 : 0x22);
         int rippleColor = withAlpha(primaryText, isDarkSurface ? 0x26 : 0x1A);
 
         ThemeTokens tokens = new ThemeTokens(
-                clonedSurface,
                 surfaceColor,
                 primaryText,
                 secondaryText,
                 vividAccent,
                 tonalPillBg,
                 tonalPillText,
-                dividerColor,
                 rippleColor);
         cachedThemeTokens = new ThemeTokensCache(
                 headerIdentity, uiModeNight, headerWidth, tokens);
@@ -953,11 +915,9 @@ public final class YandexT9CandidateBarView {
         if (contrastRatio(accent, surfaceColor) >= 3.2f) {
             return accent;
         }
-        // Boost HSV value/saturation toward light or dark side to keep hue while guaranteeing legibility.
         float[] hsv = new float[3];
         Color.colorToHSV(accent, hsv);
         if (hsv[1] < 0.15f) {
-            // Nearly achromatic action key -> prefer Material You or crisp Google blue.
             if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Integer monet = Api31ColorHelper.getSystemAccent(context, isDarkSurface);
                 if (monet != null && contrastRatio(monet, surfaceColor) >= 3.0f) {
@@ -980,7 +940,7 @@ public final class YandexT9CandidateBarView {
         return isDarkSurface ? 0xFF8AB4F8 : 0xFF1A73E8;
     }
 
-    private static SurfaceSample sampleSurfaceColor(
+    private static int sampleSurfaceColor(
             Context context, FrameLayout host, View headerHolder, View softKeyboardView) {
         Resources res = context != null ? context.getResources() : null;
         Drawable headerDrawable = null;
@@ -1003,33 +963,16 @@ public final class YandexT9CandidateBarView {
             backingColor = sampleBackingSurfaceColor(host, headerHolder, softKeyboardView, res);
         }
 
-        int resolvedRgb;
         if (headerOpaque) {
-            resolvedRgb = opaque(headerColor);
+            return opaque(headerColor);
         } else if (headerColor != null && Color.alpha(headerColor) > 0 && backingColor != null) {
-            resolvedRgb = compositeOver(headerColor, opaque(backingColor));
+            return compositeOver(headerColor, opaque(backingColor));
         } else if (backingColor != null) {
-            resolvedRgb = opaque(backingColor);
+            return opaque(backingColor);
         } else if (headerColor != null && Color.alpha(headerColor) > 0) {
-            resolvedRgb = opaque(headerColor);
-        } else {
-            resolvedRgb = isSystemDark(context) ? 0xFF1B1C1E : 0xFFECEFF4;
+            return opaque(headerColor);
         }
-        return new SurfaceSample(headerDrawable, headerOpaque, resolvedRgb);
-    }
-
-    private static Drawable resolveClonedSurfaceDrawable(
-            Drawable headerDrawable, boolean headerOpaque, Resources res) {
-        // Only clone non-solid header drawables when verified 100% opaque with zero transparent corners
-        // (protects Frosted Glass and transparent headers from stock-icon bleed-through).
-        if (headerDrawable != null && headerOpaque && !(headerDrawable instanceof ColorDrawable)
-                && !(headerDrawable instanceof GradientDrawable)) {
-            Drawable clone = cloneDrawable(headerDrawable, res);
-            if (clone != null && isDrawableFullyOpaque(clone)) {
-                return clone;
-            }
-        }
-        return null;
+        return isSystemDark(context) ? 0xFF1B1C1E : 0xFFECEFF4;
     }
 
     private static Integer sampleBackingSurfaceColor(
@@ -1039,7 +982,6 @@ public final class YandexT9CandidateBarView {
                 ".keyboard-base-area",
                 ".keyboard-body-area"
         };
-        // Check ancestors & siblings of headerHolder up to host first.
         View walk = headerHolder;
         int depth = 0;
         while (walk != null && depth < 8) {
@@ -1080,7 +1022,6 @@ public final class YandexT9CandidateBarView {
             depth++;
         }
 
-        // Check host descendants up to depth 6.
         for (String areaTag : areaTags) {
             View match = findDescendantByTag(host, areaTag, 6);
             if (match != null && match.getBackground() != null) {
@@ -1091,7 +1032,6 @@ public final class YandexT9CandidateBarView {
             }
         }
 
-        // Last resort: softKeyboardView background or its ancestors.
         View kb = softKeyboardView;
         int kbDepth = 0;
         while (kb != null && kbDepth < 6) {
@@ -1255,7 +1195,6 @@ public final class YandexT9CandidateBarView {
                 return bmColor;
             }
         }
-        // Safe API 26+ 1x1 white pixel probe (works for PorterDuffColorFilter & LightingColorFilter).
         Bitmap bmp = null;
         try {
             bmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
@@ -1314,7 +1253,6 @@ public final class YandexT9CandidateBarView {
         }
         if (current instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) current;
-            // Iterate in reverse so bottom-right Enter/Action key is reached in ~10-15 views.
             for (int i = group.getChildCount() - 1; i >= 0; i--) {
                 Integer found = findActionKeyFillRecursive(
                         group.getChildAt(i), res, surfaceColor, depth + 1, visited);
@@ -1390,27 +1328,6 @@ public final class YandexT9CandidateBarView {
             return bmp.getPixel(2, 2);
         } catch (Throwable ignored) {
             return null;
-        } finally {
-            if (bmp != null) {
-                bmp.recycle();
-            }
-        }
-    }
-
-    private static boolean isDrawableFullyOpaque(Drawable clone) {
-        Bitmap bmp = null;
-        try {
-            bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(bmp);
-            clone.setBounds(0, 0, 4, 4);
-            clone.draw(canvas);
-            return Color.alpha(bmp.getPixel(0, 0)) >= 250
-                    && Color.alpha(bmp.getPixel(3, 0)) >= 250
-                    && Color.alpha(bmp.getPixel(0, 3)) >= 250
-                    && Color.alpha(bmp.getPixel(3, 3)) >= 250
-                    && Color.alpha(bmp.getPixel(2, 2)) >= 250;
-        } catch (Throwable ignored) {
-            return false;
         } finally {
             if (bmp != null) {
                 bmp.recycle();
@@ -1501,36 +1418,8 @@ public final class YandexT9CandidateBarView {
     }
 
     // -------------------------------------------------------------------------
-    // Suggestion list & View utilities
+    // View & Drawable utilities
     // -------------------------------------------------------------------------
-
-    private static List<SlotEntry> collectDistinctSuggestions(
-            List<YandexT9ProtoModels.SuggestionItem> suggestions) {
-        List<SlotEntry> out = new ArrayList<>(4);
-        if (suggestions == null || suggestions.isEmpty()) {
-            return out;
-        }
-        for (int i = 0; i < suggestions.size(); i++) {
-            YandexT9ProtoModels.SuggestionItem item = suggestions.get(i);
-            if (item == null || item.text == null || item.text.isEmpty()) {
-                continue;
-            }
-            boolean dup = false;
-            for (int j = 0; j < out.size(); j++) {
-                if (out.get(j).text.equals(item.text)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                out.add(new SlotEntry(i, item.text));
-                if (out.size() >= 5) {
-                    break;
-                }
-            }
-        }
-        return out;
-    }
 
     private static String viewTagLower(View view) {
         if (view == null) {
@@ -1543,50 +1432,11 @@ public final class YandexT9CandidateBarView {
         return "";
     }
 
-    private static String safeResourceEntryName(View view) {
-        int id = view.getId();
-        if (id == View.NO_ID) {
-            return "";
-        }
-        try {
-            Resources resources = view.getResources();
-            if (resources == null) {
-                return "";
-            }
-            String name = resources.getResourceEntryName(id);
-            return name == null ? "" : name.toLowerCase(Locale.ROOT);
-        } catch (Resources.NotFoundException notFound) {
-            return "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
     private static GradientDrawable roundedShape(int fillColor, int radiusPx) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(fillColor);
         drawable.setCornerRadius(radiusPx);
         return drawable;
-    }
-
-    private static Drawable createFlatSlotBackground(
-            Context context, int rippleColor) {
-        RippleDrawable ripple = new RippleDrawable(
-                ColorStateList.valueOf(rippleColor),
-                null,
-                roundedShape(Color.WHITE, dp(context, FLAT_RIPPLE_RADIUS_DP)));
-        return new InsetDrawable(ripple, dp(context, 2), dp(context, 4), dp(context, 2), dp(context, 4));
-    }
-
-    private static Drawable createTonalPillSlotBackground(
-            Context context, int fillColor, int rippleColor, int barHeightPx) {
-        int radius = dp(context, PILL_RADIUS_DP);
-        RippleDrawable ripple = new RippleDrawable(
-                ColorStateList.valueOf(rippleColor),
-                roundedShape(fillColor, radius),
-                roundedShape(Color.WHITE, radius));
-        int vInset = Math.max(dp(context, 2), (barHeightPx - dp(context, PILL_HEIGHT_DP)) / 2);
-        return new InsetDrawable(ripple, dp(context, 2), vInset, dp(context, 2), vInset);
     }
 
     private static Drawable createTonalPillBackground(
@@ -1679,11 +1529,15 @@ public final class YandexT9CandidateBarView {
         }
 
         public void hide() {
-            runSafely(() -> root.setVisibility(View.GONE));
+            runSafely(() -> {
+                GboardNativeCandidateBridge.restoreMiddleToolbarViews();
+                root.setVisibility(View.GONE);
+            });
         }
 
         public void close() {
             runSafely(() -> {
+                GboardNativeCandidateBridge.restoreMiddleToolbarViews();
                 root.detachHeaderObserver();
                 if (root.getParent() instanceof ViewGroup) {
                     ((ViewGroup) root.getParent()).removeView(root);
@@ -1693,21 +1547,13 @@ public final class YandexT9CandidateBarView {
     }
 
     // -------------------------------------------------------------------------
-    // Persistent Reused Native Candidate Bar Container
+    // Transparent Banner Container (Neurocorrect & Setup ONLY)
     // -------------------------------------------------------------------------
 
     private static final class CandidateBarRoot extends FrameLayout {
         private static final int MODE_NONE = 0;
-        private static final int MODE_CANDIDATES = 1;
-        private static final int MODE_NEURO = 2;
-        private static final int MODE_SETUP = 3;
-
-        private final LinearLayout candidatesRow;
-        private final TextView slotLeft;
-        private final View divider1;
-        private final TextView slotCenter;
-        private final View divider2;
-        private final TextView slotRight;
+        private static final int MODE_NEURO = 1;
+        private static final int MODE_SETUP = 2;
 
         private final LinearLayout neuroRow;
         private final LinearLayout neuroPill;
@@ -1721,8 +1567,7 @@ public final class YandexT9CandidateBarView {
 
         private int activeMode = MODE_NONE;
         private ThemeTokens lastAppliedTokens;
-        private int lastAppliedBarHeightPx = -1;
-        private boolean lastCenterHadPill;
+        private boolean lastDockedOnHeader;
 
         private WeakReference<View> observedHeaderRef = new WeakReference<>(null);
         private WeakReference<View> lastSoftKeyboardRef = new WeakReference<>(null);
@@ -1746,6 +1591,7 @@ public final class YandexT9CandidateBarView {
                 }
                 FrameLayout host = (FrameLayout) parent;
                 View softKb = lastSoftKeyboardRef.get();
+                cachedPlacement = null;
                 Placement updated = resolvePlacement(host, softKb);
                 if (updated == null) {
                     return;
@@ -1756,7 +1602,10 @@ public final class YandexT9CandidateBarView {
                 ThemeTokens tokens = resolveThemeTokens(
                         host, updated.headerHolder, updated.activeSoftKeyboardView, sizeChanged);
                 applyPlacementAndTheme(updated, tokens);
-                reapplyActiveModeStyling(tokens, updated.height);
+                reapplyActiveModeStyling(tokens);
+                if (updated.headerHolder != null) {
+                    GboardNativeCandidateBridge.suppressMiddleToolbarViews(updated.headerHolder);
+                }
             }
         };
 
@@ -1793,37 +1642,11 @@ public final class YandexT9CandidateBarView {
             setFocusable(false);
             setOutlineProvider(null);
             setClipToPadding(true);
+            setBackground(null);
 
-            // 1. Native 3-slot candidate strip.
-            candidatesRow = new LinearLayout(context);
-            candidatesRow.setOrientation(LinearLayout.HORIZONTAL);
-            candidatesRow.setGravity(Gravity.CENTER_VERTICAL);
             int padH = dp(context, 4);
-            candidatesRow.setPadding(padH, 0, padH, 0);
 
-            slotLeft = createCandidateSlotView(context, false);
-            divider1 = createDividerView(context);
-            slotCenter = createCandidateSlotView(context, true);
-            divider2 = createDividerView(context);
-            slotRight = createCandidateSlotView(context, false);
-
-            candidatesRow.addView(slotLeft, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            candidatesRow.addView(divider1, new LinearLayout.LayoutParams(
-                    Math.max(1, Math.round(dpFloat(context, 0.75f))),
-                    dp(context, 20)));
-            candidatesRow.addView(slotCenter, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
-            candidatesRow.addView(divider2, new LinearLayout.LayoutParams(
-                    Math.max(1, Math.round(dpFloat(context, 0.75f))),
-                    dp(context, 20)));
-            candidatesRow.addView(slotRight, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            candidatesRow.setVisibility(View.GONE);
-            addView(candidatesRow, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-            // 2. Native Proofread / Neurocorrect strip.
+            // 1. Transparent Proofread / Neurocorrect strip.
             neuroRow = new LinearLayout(context);
             neuroRow.setOrientation(LinearLayout.HORIZONTAL);
             neuroRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1868,7 +1691,7 @@ public final class YandexT9CandidateBarView {
             addView(neuroRow, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            // 3. First-run setup banner strip (same flush header container).
+            // 2. Transparent first-run Setup banner strip.
             setupRow = new LinearLayout(context);
             setupRow.setOrientation(LinearLayout.HORIZONTAL);
             setupRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1904,33 +1727,11 @@ public final class YandexT9CandidateBarView {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
-        private static TextView createCandidateSlotView(Context context, boolean isCenter) {
-            TextView tv = new TextView(context);
-            tv.setGravity(Gravity.CENTER);
-            tv.setTypeface(isCenter ? TYPEFACE_MEDIUM : TYPEFACE_REGULAR);
-            tv.setMaxLines(1);
-            tv.setHorizontallyScrolling(false);
-            tv.setEllipsize(TextUtils.TruncateAt.END);
-            tv.setIncludeFontPadding(false);
-            int padH = dp(context, 6);
-            tv.setPadding(padH, 0, padH, 0);
-            tv.setAutoSizeTextTypeUniformWithConfiguration(
-                    12, isCenter ? 16 : 15, 1, TypedValue.COMPLEX_UNIT_SP);
-            tv.setClickable(true);
-            tv.setFocusable(true);
-            return tv;
-        }
-
-        private static View createDividerView(Context context) {
-            View divider = new View(context);
-            divider.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            return divider;
-        }
-
         void applyPlacementAndTheme(Placement placement, ThemeTokens tokens) {
             lastSoftKeyboardRef = new WeakReference<>(placement.activeSoftKeyboardView);
             attachHeaderObserver(placement.headerHolder);
-            if (placement.headerHolder != null) {
+            boolean dockedOnHeader = placement.headerHolder != null;
+            if (dockedOnHeader) {
                 placement.headerHolder.getLocationOnScreen(headerLocScratch);
                 lastHeaderScreenX = headerLocScratch[0];
                 lastHeaderScreenY = headerLocScratch[1];
@@ -1961,132 +1762,55 @@ public final class YandexT9CandidateBarView {
             }
             setOutlineProvider(null);
 
-            if (lastAppliedTokens == null
-                    || lastAppliedTokens.surfaceColor != tokens.surfaceColor
-                    || lastAppliedTokens.surfaceDrawable != tokens.surfaceDrawable) {
-                if (tokens.surfaceDrawable != null) {
-                    Drawable copy = cloneDrawable(tokens.surfaceDrawable, getResources());
-                    if (copy != null) {
-                        setBackground(copy);
-                    } else {
-                        setBackgroundColor(tokens.surfaceColor);
-                    }
-                } else {
+            if (dockedOnHeader) {
+                // 100% transparent container so Gboard's live Frosted Glass shines through.
+                if (getBackground() != null) {
+                    setBackground(null);
+                }
+            } else {
+                // Fallback only when headerHolder is absent.
+                if (lastDockedOnHeader || lastAppliedTokens == null
+                        || lastAppliedTokens.surfaceColor != tokens.surfaceColor
+                        || getBackground() == null) {
                     setBackgroundColor(tokens.surfaceColor);
                 }
             }
-
-            if (lastAppliedBarHeightPx != placement.height) {
-                int dividerHeight = Math.max(dp(getContext(), 14),
-                        Math.round(placement.height * 0.45f));
-                updateDividerHeight(divider1, dividerHeight);
-                updateDividerHeight(divider2, dividerHeight);
-            }
+            lastDockedOnHeader = dockedOnHeader;
         }
 
-        private static void updateDividerHeight(View divider, int targetHeight) {
-            ViewGroup.LayoutParams lp = divider.getLayoutParams();
-            if (lp != null && lp.height != targetHeight) {
-                lp.height = targetHeight;
-                divider.setLayoutParams(lp);
-            }
-        }
-
-        void bindCandidates(
-                List<SlotEntry> entries,
-                String verbatimTyped,
-                boolean willAutocorrect,
+        void bindNeurocorrect(
                 String neuroOriginal,
                 String neuroCorrected,
                 ThemeTokens tokens,
-                int barHeightPx,
                 Listener listener) {
-            if (neuroCorrected != null && !neuroCorrected.isEmpty()
-                    && neuroOriginal != null && !neuroOriginal.isEmpty()
-                    && !neuroOriginal.equals(neuroCorrected)) {
-                activeMode = MODE_NEURO;
-                candidatesRow.setVisibility(View.GONE);
-                setupRow.setVisibility(View.GONE);
-                neuroRow.setVisibility(View.VISIBLE);
-
-                applyNeuroStyling(tokens);
-                setTextIfChanged(neuroLabel, neuroCorrected);
-                neuroPill.setContentDescription("Исправить пунктуацию: " + neuroCorrected);
-                neuroPill.setOnClickListener(v -> {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                    runSafely(() -> {
-                        if (listener != null) {
-                            listener.onNeurocorrectClicked(neuroOriginal, neuroCorrected);
-                        }
-                    });
-                });
-                neuroDismissBtn.setOnClickListener(v -> {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                    runSafely(() -> {
-                        if (listener != null) {
-                            listener.onNeurocorrectDismissed();
-                        }
-                    });
-                });
-                lastAppliedTokens = tokens;
-                lastAppliedBarHeightPx = barHeightPx;
-                return;
-            }
-
-            activeMode = MODE_CANDIDATES;
-            neuroRow.setVisibility(View.GONE);
+            activeMode = MODE_NEURO;
             setupRow.setVisibility(View.GONE);
-            candidatesRow.setVisibility(View.VISIBLE);
+            neuroRow.setVisibility(View.VISIBLE);
 
-            SlotEntry centerEntry = entries.get(0);
-            SlotEntry leftEntry = null;
-            SlotEntry rightEntry = null;
-
-            boolean hasVerbatim = verbatimTyped != null && !verbatimTyped.isEmpty();
-            boolean centerHasPill = willAutocorrect && hasVerbatim
-                    && !verbatimTyped.equals(centerEntry.text);
-
-            if (centerHasPill) {
-                leftEntry = new SlotEntry(-1, verbatimTyped);
-                // Pick first distinct suggestion not matching center or verbatim.
-                for (int i = 1; i < entries.size(); i++) {
-                    SlotEntry cand = entries.get(i);
-                    if (!cand.text.equals(verbatimTyped)
-                            && !cand.text.equals(centerEntry.text)) {
-                        rightEntry = cand;
-                        break;
+            applyNeuroStyling(tokens);
+            setTextIfChanged(neuroLabel, neuroCorrected);
+            neuroPill.setContentDescription("Исправить пунктуацию: " + neuroCorrected);
+            neuroPill.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                runSafely(() -> {
+                    if (listener != null) {
+                        listener.onNeurocorrectClicked(neuroOriginal, neuroCorrected);
                     }
-                }
-            } else {
-                if (entries.size() >= 2) {
-                    leftEntry = entries.get(1);
-                }
-                if (entries.size() >= 3) {
-                    rightEntry = entries.get(2);
-                }
-            }
-
-            applyCandidateStyling(tokens, barHeightPx, centerHasPill);
-            bindSlot(slotLeft, leftEntry, listener);
-            bindSlot(slotCenter, centerEntry, listener);
-            bindSlot(slotRight, rightEntry, listener);
-
-            boolean showDividers = !centerHasPill;
-            divider1.setVisibility(
-                    showDividers && leftEntry != null && centerEntry != null
-                            ? View.VISIBLE : View.GONE);
-            divider2.setVisibility(
-                    showDividers && centerEntry != null && rightEntry != null
-                            ? View.VISIBLE : View.GONE);
-
+                });
+            });
+            neuroDismissBtn.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                runSafely(() -> {
+                    if (listener != null) {
+                        listener.onNeurocorrectDismissed();
+                    }
+                });
+            });
             lastAppliedTokens = tokens;
-            lastAppliedBarHeightPx = barHeightPx;
-            lastCenterHadPill = centerHasPill;
         }
 
         void bindSetupBanner(ThemeTokens tokens, Listener listener) {
             activeMode = MODE_SETUP;
-            candidatesRow.setVisibility(View.GONE);
             neuroRow.setVisibility(View.GONE);
             setupRow.setVisibility(View.VISIBLE);
 
@@ -2110,46 +1834,13 @@ public final class YandexT9CandidateBarView {
             lastAppliedTokens = tokens;
         }
 
-        void reapplyActiveModeStyling(ThemeTokens tokens, int barHeightPx) {
-            if (activeMode == MODE_CANDIDATES) {
-                applyCandidateStylingForce(tokens, barHeightPx, lastCenterHadPill);
-            } else if (activeMode == MODE_NEURO) {
+        void reapplyActiveModeStyling(ThemeTokens tokens) {
+            if (activeMode == MODE_NEURO) {
                 applyNeuroStylingForce(tokens);
             } else if (activeMode == MODE_SETUP) {
                 applySetupStylingForce(tokens);
             }
             lastAppliedTokens = tokens;
-            lastAppliedBarHeightPx = barHeightPx;
-        }
-
-        private void applyCandidateStyling(ThemeTokens tokens, int barHeightPx, boolean centerHasPill) {
-            boolean themeChanged = lastAppliedTokens == null
-                    || !lastAppliedTokens.sameVisualPalette(tokens);
-            boolean heightChanged = lastAppliedBarHeightPx != barHeightPx;
-            boolean pillChanged = lastCenterHadPill != centerHasPill;
-            if (themeChanged || heightChanged || pillChanged || slotCenter.getBackground() == null) {
-                applyCandidateStylingForce(tokens, barHeightPx, centerHasPill);
-            }
-        }
-
-        private void applyCandidateStylingForce(
-                ThemeTokens tokens, int barHeightPx, boolean centerHasPill) {
-            Context ctx = getContext();
-            slotLeft.setTextColor(tokens.primaryText);
-            slotLeft.setBackground(createFlatSlotBackground(ctx, tokens.rippleColor));
-            slotRight.setTextColor(tokens.primaryText);
-            slotRight.setBackground(createFlatSlotBackground(ctx, tokens.rippleColor));
-
-            if (centerHasPill) {
-                slotCenter.setTextColor(tokens.tonalPillText);
-                slotCenter.setBackground(createTonalPillSlotBackground(
-                        ctx, tokens.tonalPillBg, tokens.rippleColor, barHeightPx));
-            } else {
-                slotCenter.setTextColor(tokens.primaryText);
-                slotCenter.setBackground(createFlatSlotBackground(ctx, tokens.rippleColor));
-            }
-            divider1.setBackgroundColor(tokens.dividerColor);
-            divider2.setBackgroundColor(tokens.dividerColor);
         }
 
         private void applyNeuroStyling(ThemeTokens tokens) {
@@ -2187,27 +1878,6 @@ public final class YandexT9CandidateBarView {
             setupDismissBtn.setBackground(createCircularIconRipple(ctx, tokens.rippleColor));
         }
 
-        private static void bindSlot(TextView slot, SlotEntry entry, Listener listener) {
-            if (entry == null || entry.text == null || entry.text.isEmpty()) {
-                slot.setVisibility(View.GONE);
-                slot.setOnClickListener(null);
-                return;
-            }
-            slot.setVisibility(View.VISIBLE);
-            setTextIfChanged(slot, entry.text);
-            slot.setContentDescription("Подсказка " + entry.text);
-            final int slotIndex = entry.index;
-            final String slotText = entry.text;
-            slot.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                runSafely(() -> {
-                    if (listener != null) {
-                        listener.onCandidateClicked(slotIndex, slotText);
-                    }
-                });
-            });
-        }
-
         private static void setTextIfChanged(TextView tv, String text) {
             CharSequence current = tv.getText();
             if (current == null || !text.equals(current.toString())) {
@@ -2240,6 +1910,7 @@ public final class YandexT9CandidateBarView {
         @Override
         protected void onDetachedFromWindow() {
             detachHeaderObserver();
+            GboardNativeCandidateBridge.restoreMiddleToolbarViews();
             super.onDetachedFromWindow();
         }
     }
@@ -2303,7 +1974,6 @@ public final class YandexT9CandidateBarView {
             float scale = size / 24f;
 
             if (iconType == ICON_SPARKLE) {
-                // Material 3 Proofread 4-point primary star + companion corner sparkle (24x24 grid).
                 addFourPointStar(path, left, top, scale, 10.5f, 13.0f, 8.5f);
                 addFourPointStar(path, left, top, scale, 18.8f, 5.2f, 3.4f);
             } else {
@@ -2558,16 +2228,6 @@ public final class YandexT9CandidateBarView {
     // Internal Value Objects
     // -------------------------------------------------------------------------
 
-    private static final class SlotEntry {
-        final int index;
-        final String text;
-
-        SlotEntry(int index, String text) {
-            this.index = index;
-            this.text = text;
-        }
-    }
-
     private static final class HeaderInsets {
         static final HeaderInsets ZERO = new HeaderInsets(0, 0);
         final int leftInset;
@@ -2603,47 +2263,80 @@ public final class YandexT9CandidateBarView {
         }
     }
 
-    private static final class SurfaceSample {
-        final Drawable headerDrawable;
-        final boolean headerOpaque;
-        final int surfaceColor;
+    private static final class PlacementCache {
+        final int hostIdentity;
+        final int hostWidth;
+        final int hostHeight;
+        final int hostScreenX;
+        final int hostScreenY;
+        final int headerIdentity;
+        final int headerWidth;
+        final int headerHeight;
+        final int headerScreenX;
+        final int headerScreenY;
+        final int leftMargin;
+        final int topMargin;
+        final int width;
+        final int height;
+        final float elevation;
 
-        SurfaceSample(Drawable headerDrawable, boolean headerOpaque, int surfaceColor) {
-            this.headerDrawable = headerDrawable;
-            this.headerOpaque = headerOpaque;
-            this.surfaceColor = surfaceColor;
+        PlacementCache(
+                int hostIdentity,
+                int hostWidth,
+                int hostHeight,
+                int hostScreenX,
+                int hostScreenY,
+                int headerIdentity,
+                int headerWidth,
+                int headerHeight,
+                int headerScreenX,
+                int headerScreenY,
+                int leftMargin,
+                int topMargin,
+                int width,
+                int height,
+                float elevation) {
+            this.hostIdentity = hostIdentity;
+            this.hostWidth = hostWidth;
+            this.hostHeight = hostHeight;
+            this.hostScreenX = hostScreenX;
+            this.hostScreenY = hostScreenY;
+            this.headerIdentity = headerIdentity;
+            this.headerWidth = headerWidth;
+            this.headerHeight = headerHeight;
+            this.headerScreenX = headerScreenX;
+            this.headerScreenY = headerScreenY;
+            this.leftMargin = leftMargin;
+            this.topMargin = topMargin;
+            this.width = width;
+            this.height = height;
+            this.elevation = elevation;
         }
     }
 
     private static final class ThemeTokens {
-        final Drawable surfaceDrawable;
         final int surfaceColor;
         final int primaryText;
         final int secondaryText;
         final int accentColor;
         final int tonalPillBg;
         final int tonalPillText;
-        final int dividerColor;
         final int rippleColor;
 
         ThemeTokens(
-                Drawable surfaceDrawable,
                 int surfaceColor,
                 int primaryText,
                 int secondaryText,
                 int accentColor,
                 int tonalPillBg,
                 int tonalPillText,
-                int dividerColor,
                 int rippleColor) {
-            this.surfaceDrawable = surfaceDrawable;
             this.surfaceColor = surfaceColor;
             this.primaryText = primaryText;
             this.secondaryText = secondaryText;
             this.accentColor = accentColor;
             this.tonalPillBg = tonalPillBg;
             this.tonalPillText = tonalPillText;
-            this.dividerColor = dividerColor;
             this.rippleColor = rippleColor;
         }
 
@@ -2655,7 +2348,6 @@ public final class YandexT9CandidateBarView {
                     && accentColor == other.accentColor
                     && tonalPillBg == other.tonalPillBg
                     && tonalPillText == other.tonalPillText
-                    && dividerColor == other.dividerColor
                     && rippleColor == other.rippleColor;
         }
     }

@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -29,6 +30,8 @@ import ru.yandex.androidkeyboard.nativecode.Native;
  * the host Gboard process and cleanly degrade to stock Gboard behavior.
  */
 public final class YandexT9Engine {
+    public static final int MAX_FUZZY_QUERY_LENGTH = 24;
+
     private static final String TAG = "YandexT9Engine";
     private static final int MAX_POINTER_POINTS = 600;
     private static final int DEFAULT_AUTOCORRECT_TYPE = 0;
@@ -223,9 +226,11 @@ public final class YandexT9Engine {
     private final Object lock = new Object();
 
     private boolean nativeLoaded;
+    private volatile boolean nativeLoadedFast;
     private String lastNativeLoadError = "";
     private boolean multiAutoccInitialized;
     private final Map<String, OpenedDictionary> openedDictionaries = new LinkedHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> openedLocalesFast = new ConcurrentHashMap<>();
     private final Map<String, CachedProximity> proximityCache = new LinkedHashMap<>();
     private final Map<String, CachedLayoutGeometry> layoutGeometries = new LinkedHashMap<>();
     private final Map<String, CachedProximity> companionProximityCache = new LinkedHashMap<>();
@@ -279,6 +284,56 @@ public final class YandexT9Engine {
             current = new YandexT9Engine(appCtx, assets, JNI_NATIVE_OPS, executor);
             instance = current;
             return current;
+        }
+    }
+
+    /**
+     * Lock-free fast check for whether native library loading has succeeded. Safe on Main UI thread.
+     */
+    public boolean isNativeLoadedFast() {
+        return nativeLoadedFast;
+    }
+
+    /**
+     * Lock-free fast check for whether {@code locale}'s dictionary is already open and ready.
+     * Never acquires {@code lock} and never touches disk (uses cached {@link YandexT9AssetManager}).
+     */
+    public boolean isLocaleReadyFast(String locale) {
+        String lang = normalizeLocale(locale);
+        if (lang == null) {
+            return false;
+        }
+        if (!Boolean.TRUE.equals(openedLocalesFast.get(lang))) {
+            return false;
+        }
+        if (assetManager != null
+                && (!assetManager.isCoreEngineReady() || !assetManager.isLanguageDownloaded(lang))) {
+            openedLocalesFast.remove(lang);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Triggers off-UI-thread dictionary opening for {@code locale} when not already ready.
+     */
+    public void ensureLoadedForLocaleAsync(final String locale) {
+        if (isLocaleReadyFast(locale)) {
+            return;
+        }
+        if (saveExecutor == null || saveExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            saveExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    ensureLoadedForLocale(locale);
+                }
+            });
+        } catch (Throwable t) {
+            safeLogWarn("ensureLoadedForLocaleAsync failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("ensureLoadedForLocaleAsync:" + locale, t);
         }
     }
 
@@ -528,6 +583,18 @@ public final class YandexT9Engine {
         }
 
         String safeInput = isSwipe ? "" : (typedInput != null ? typedInput : "");
+        if (!isSwipe && safeInput.length() > MAX_FUZZY_QUERY_LENGTH) {
+            YandexT9ProtoModels.SuggestionsResult verbatimOnly =
+                    new YandexT9ProtoModels.SuggestionsResult(
+                            Collections.singletonList(
+                                    new YandexT9ProtoModels.SuggestionItem(safeInput, 0, "", null)),
+                            false,
+                            Collections.<String>emptyList(),
+                            false
+                    );
+            YandexT9Diagnostics.recordSuggestions(lang, safeInput, 1, false, false);
+            return verbatimOnly;
+        }
         List<YandexT9ProtoModels.TouchPoint> boundedPoints = boundPoints(points);
         List<YandexT9ProtoModels.WordInfo> prevWordsInfo =
                 buildPrevWordsInfo(prevWords, startOfSentence);
@@ -1176,6 +1243,7 @@ public final class YandexT9Engine {
                     }
                 }
                 openedDictionaries.clear();
+                openedLocalesFast.clear();
             }
         } catch (Throwable t) {
             safeLogWarn("release failed: " + t.getMessage());
@@ -1196,6 +1264,7 @@ public final class YandexT9Engine {
         try {
             nativeOps.loadLibrary(nativeDir);
             nativeLoaded = true;
+            nativeLoadedFast = true;
             lastNativeLoadError = "";
             YandexT9Diagnostics.recordNativeLoad(true, dirPath, "");
             return true;
@@ -1319,6 +1388,7 @@ public final class YandexT9Engine {
                 return false;
             }
             openedDictionaries.put(lang, new OpenedDictionary(lang, handle, personalFile));
+            openedLocalesFast.put(lang, Boolean.TRUE);
             YandexT9Diagnostics.recordDictOpen(lang, handle, dictBytes, "");
             return true;
         } catch (Throwable t) {
@@ -1362,6 +1432,7 @@ public final class YandexT9Engine {
     }
 
     private void closeDictionaryLocked(String lang) {
+        openedLocalesFast.remove(lang);
         OpenedDictionary removed = openedDictionaries.remove(lang);
         if (removed != null && removed.handle != 0L) {
             try {

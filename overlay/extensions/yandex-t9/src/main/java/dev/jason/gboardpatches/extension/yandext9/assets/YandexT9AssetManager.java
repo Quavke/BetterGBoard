@@ -20,6 +20,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -67,6 +68,9 @@ public final class YandexT9AssetManager {
     private final Object catalogLock = new Object();
     private final Object downloadLock = new Object();
     private volatile YandexT9AssetCatalog cachedCatalog;
+    private volatile Boolean cachedCoreReady;
+    private volatile Boolean cachedMultiAutoccDownloaded;
+    private final ConcurrentHashMap<String, Boolean> cachedLangDownloaded = new ConcurrentHashMap<>();
 
     private YandexT9AssetManager(Context appContext, File nativeLibDir, File dataRootDir,
             YandexT9AssetCatalog preloadedCatalog, CatalogLoader catalogLoader) {
@@ -148,10 +152,20 @@ public final class YandexT9AssetManager {
             }
             if (catalog != null && !isCatalogEmpty(catalog)) {
                 cachedCatalog = catalog;
+                invalidateCache();
                 return catalog;
             }
             return catalog != null ? catalog : YandexT9AssetCatalog.empty();
         }
+    }
+
+    /**
+     * Clears in-memory file-presence caches so subsequent queries re-check disk state.
+     */
+    public void invalidateCache() {
+        cachedCoreReady = null;
+        cachedMultiAutoccDownloaded = null;
+        cachedLangDownloaded.clear();
     }
 
     private static boolean isCatalogEmpty(YandexT9AssetCatalog catalog) {
@@ -230,12 +244,20 @@ public final class YandexT9AssetManager {
     }
 
     public boolean isCoreEngineReady() {
+        Boolean cached = cachedCoreReady;
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean ready;
         List<YandexT9AssetCatalog.NativeLibEntry> t9Libs = getCatalog().getT9NativeLibs();
         if (t9Libs.isEmpty()) {
             File lib = new File(nativeLibDir, "libjni_ykeyboard3.so");
-            return lib.isFile() && lib.length() > 0L;
+            ready = lib.isFile() && lib.length() > 0L;
+        } else {
+            ready = areNativeLibsPresent(t9Libs);
         }
-        return areNativeLibsPresent(t9Libs);
+        cachedCoreReady = Boolean.valueOf(ready);
+        return ready;
     }
 
     public boolean isNeurocorrectReady() {
@@ -259,6 +281,16 @@ public final class YandexT9AssetManager {
         if (key == null) {
             return false;
         }
+        Boolean cached = cachedLangDownloaded.get(key);
+        if (cached != null) {
+            return cached.booleanValue();
+        }
+        boolean ready = isLanguageDownloadedUncached(key);
+        cachedLangDownloaded.put(key, Boolean.valueOf(ready));
+        return ready;
+    }
+
+    private boolean isLanguageDownloadedUncached(String key) {
         File mainFile = getMainDictFile(key);
         if (mainFile == null || !mainFile.isFile()) {
             return false;
@@ -271,15 +303,24 @@ public final class YandexT9AssetManager {
     }
 
     public boolean isMultiAutoccDownloaded() {
+        Boolean cached = cachedMultiAutoccDownloaded;
+        if (cached != null) {
+            return cached.booleanValue();
+        }
         File file = getMultiAutoccFile();
+        boolean ready;
         if (file == null || !file.isFile()) {
-            return false;
+            ready = false;
+        } else {
+            YandexT9AssetCatalog.AssetFileEntry entry = getCatalog().getSharedEntry(SHARED_MULTI_AUTOCC);
+            if (entry != null && entry.unpackedSize > 0L) {
+                ready = file.length() == entry.unpackedSize;
+            } else {
+                ready = file.length() > 0L;
+            }
         }
-        YandexT9AssetCatalog.AssetFileEntry entry = getCatalog().getSharedEntry(SHARED_MULTI_AUTOCC);
-        if (entry != null && entry.unpackedSize > 0L) {
-            return file.length() == entry.unpackedSize;
-        }
-        return file.length() > 0L;
+        cachedMultiAutoccDownloaded = Boolean.valueOf(ready);
+        return ready;
     }
 
     public Set<String> getDownloadedLanguages() {
@@ -296,20 +337,30 @@ public final class YandexT9AssetManager {
 
     public void downloadPresetRuEn(ProgressListener listener) throws IOException {
         synchronized (downloadLock) {
-            YandexT9AssetCatalog catalog = getCatalog();
-            ensureNativeLibsLocked(catalog.getApkSource(), catalog.getT9NativeLibs(), "core_engine", listener);
-            downloadSharedIfPresentLocked(catalog, SHARED_MULTI_AUTOCC, listener);
-            downloadSharedIfPresentLocked(catalog, SHARED_WHITELIST, listener);
-            downloadLanguageLocked(catalog, "ru", listener);
-            downloadLanguageLocked(catalog, "en", listener);
+            invalidateCache();
+            try {
+                YandexT9AssetCatalog catalog = getCatalog();
+                ensureNativeLibsLocked(catalog.getApkSource(), catalog.getT9NativeLibs(), "core_engine", listener);
+                downloadSharedIfPresentLocked(catalog, SHARED_MULTI_AUTOCC, listener);
+                downloadSharedIfPresentLocked(catalog, SHARED_WHITELIST, listener);
+                downloadLanguageLocked(catalog, "ru", listener);
+                downloadLanguageLocked(catalog, "en", listener);
+            } finally {
+                invalidateCache();
+            }
         }
     }
 
     public void downloadLanguage(String lang, ProgressListener listener) throws IOException {
         synchronized (downloadLock) {
-            YandexT9AssetCatalog catalog = getCatalog();
-            ensureNativeLibsLocked(catalog.getApkSource(), catalog.getT9NativeLibs(), "core_engine", listener);
-            downloadLanguageLocked(catalog, lang, listener);
+            invalidateCache();
+            try {
+                YandexT9AssetCatalog catalog = getCatalog();
+                ensureNativeLibsLocked(catalog.getApkSource(), catalog.getT9NativeLibs(), "core_engine", listener);
+                downloadLanguageLocked(catalog, lang, listener);
+            } finally {
+                invalidateCache();
+            }
         }
     }
 
@@ -319,48 +370,60 @@ public final class YandexT9AssetManager {
             if (key == null) {
                 return false;
             }
-            File dictDir = getDictDir(key);
-            if (!dictDir.exists()) {
-                return false;
+            try {
+                File dictDir = getDictDir(key);
+                if (!dictDir.exists()) {
+                    return false;
+                }
+                return deleteRecursively(dictDir);
+            } finally {
+                cachedLangDownloaded.remove(key);
             }
-            return deleteRecursively(dictDir);
         }
     }
 
     public void downloadNeurocorrect(ProgressListener listener) throws IOException {
         synchronized (downloadLock) {
-            YandexT9AssetCatalog catalog = getCatalog();
-            ensureNativeLibsLocked(
-                    catalog.getApkSource(),
-                    catalog.getNeurocorrectNativeLibs(),
-                    "neurocorrect_libs",
-                    listener
-            );
-            YandexT9AssetCatalog.AssetFileEntry modelEntry = catalog.getSharedEntry(SHARED_NEUROCORRECT);
-            if (modelEntry == null) {
-                throw new IOException("Neurocorrect model entry missing from catalog");
-            }
-            if (!isFileMatchingSize(getNeurocorrectModelFile(), modelEntry.unpackedSize)) {
-                downloadAndInstallAssetLocked(modelEntry, getSharedDir(), "neurocorrect_model", listener);
+            try {
+                YandexT9AssetCatalog catalog = getCatalog();
+                ensureNativeLibsLocked(
+                        catalog.getApkSource(),
+                        catalog.getNeurocorrectNativeLibs(),
+                        "neurocorrect_libs",
+                        listener
+                );
+                YandexT9AssetCatalog.AssetFileEntry modelEntry = catalog.getSharedEntry(SHARED_NEUROCORRECT);
+                if (modelEntry == null) {
+                    throw new IOException("Neurocorrect model entry missing from catalog");
+                }
+                if (!isFileMatchingSize(getNeurocorrectModelFile(), modelEntry.unpackedSize)) {
+                    downloadAndInstallAssetLocked(modelEntry, getSharedDir(), "neurocorrect_model", listener);
+                }
+            } finally {
+                cachedCoreReady = null;
             }
         }
     }
 
     public boolean deleteNeurocorrect() {
         synchronized (downloadLock) {
-            boolean deletedAny = false;
-            File modelFile = getNeurocorrectModelFile();
-            if (modelFile != null && modelFile.exists()) {
-                deletedAny |= deleteWritableOrReadOnly(modelFile);
-            }
-            List<YandexT9AssetCatalog.NativeLibEntry> neuroLibs = getCatalog().getNeurocorrectNativeLibs();
-            for (int i = 0; i < neuroLibs.size(); i++) {
-                File libFile = new File(nativeLibDir, neuroLibs.get(i).filename);
-                if (libFile.exists()) {
-                    deletedAny |= deleteWritableOrReadOnly(libFile);
+            try {
+                boolean deletedAny = false;
+                File modelFile = getNeurocorrectModelFile();
+                if (modelFile != null && modelFile.exists()) {
+                    deletedAny |= deleteWritableOrReadOnly(modelFile);
                 }
+                List<YandexT9AssetCatalog.NativeLibEntry> neuroLibs = getCatalog().getNeurocorrectNativeLibs();
+                for (int i = 0; i < neuroLibs.size(); i++) {
+                    File libFile = new File(nativeLibDir, neuroLibs.get(i).filename);
+                    if (libFile.exists()) {
+                        deletedAny |= deleteWritableOrReadOnly(libFile);
+                    }
+                }
+                return deletedAny;
+            } finally {
+                cachedCoreReady = null;
             }
-            return deletedAny;
         }
     }
 
@@ -399,7 +462,7 @@ public final class YandexT9AssetManager {
         }
         File dictDir = getDictDir(key);
         ensureDirectory(dictDir);
-        if (!isLanguageDownloaded(key)) {
+        if (!isLanguageDownloadedUncached(key)) {
             downloadAndInstallAssetLocked(pack.main, dictDir, "dict_" + key, listener);
         }
         if (pack.blacklist != null) {
@@ -538,6 +601,8 @@ public final class YandexT9AssetManager {
                     zis.closeEntry();
                 }
             }
+        } finally {
+            cachedCoreReady = null;
         }
 
         if (!remaining.isEmpty()) {
@@ -629,6 +694,8 @@ public final class YandexT9AssetManager {
             if (!tempFile.renameTo(targetFile)) {
                 throw new IOException("Failed to commit asset file: " + targetFile.getName());
             }
+            cachedMultiAutoccDownloaded = null;
+            cachedLangDownloaded.clear();
             return;
         }
 
@@ -644,6 +711,8 @@ public final class YandexT9AssetManager {
             moveDirectoryContents(stagingDir, targetDir);
         } finally {
             deleteRecursively(stagingDir);
+            cachedMultiAutoccDownloaded = null;
+            cachedLangDownloaded.clear();
         }
     }
 

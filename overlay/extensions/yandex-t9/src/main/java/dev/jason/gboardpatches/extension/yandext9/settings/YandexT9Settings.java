@@ -29,79 +29,157 @@ public final class YandexT9Settings {
     private static final boolean DEFAULT_NEUROCORRECT_ENABLED = false;
     private static final boolean DEFAULT_SETUP_BANNER_DISMISSED = false;
 
+    private static final Object CACHE_LOCK = new Object();
+
+    private static volatile SharedPreferences cachedPrefs;
+    private static volatile boolean cacheLoaded;
+    private static volatile boolean enabled = DEFAULT_ENABLED;
+    private static volatile boolean autocorrectEnabled = DEFAULT_AUTOCORRECT_ENABLED;
+    private static volatile boolean swipeEnabled = DEFAULT_SWIPE_ENABLED;
+    private static volatile boolean multiAutoccEnabled = DEFAULT_MULTI_AUTOCC_ENABLED;
+    private static volatile boolean neurocorrectEnabled = DEFAULT_NEUROCORRECT_ENABLED;
+    private static volatile boolean setupBannerDismissed = DEFAULT_SETUP_BANNER_DISMISSED;
+
     private YandexT9Settings() {
     }
 
-    public static boolean isEnabled(Context context) {
-        return readBoolean(context, KEY_ENABLED, DEFAULT_ENABLED);
+    /**
+     * Reloads all boolean preferences from {@link SharedPreferences} into in-memory volatile fields
+     * so hot {@code MotionEvent} paths never touch disk or IPC.
+     */
+    public static void refreshCache(Context context) {
+        synchronized (CACHE_LOCK) {
+            try {
+                SharedPreferences prefs = getOrResolvePreferencesLocked(context);
+                if (prefs == null) {
+                    return;
+                }
+                enabled = prefs.getBoolean(KEY_ENABLED, DEFAULT_ENABLED);
+                autocorrectEnabled = prefs.getBoolean(
+                        KEY_AUTOCORRECT_ENABLED, DEFAULT_AUTOCORRECT_ENABLED);
+                swipeEnabled = prefs.getBoolean(KEY_SWIPE_ENABLED, DEFAULT_SWIPE_ENABLED);
+                multiAutoccEnabled = prefs.getBoolean(
+                        KEY_MULTI_AUTOCC_ENABLED, DEFAULT_MULTI_AUTOCC_ENABLED);
+                neurocorrectEnabled = prefs.getBoolean(
+                        KEY_NEUROCORRECT_ENABLED, DEFAULT_NEUROCORRECT_ENABLED);
+                setupBannerDismissed = prefs.getBoolean(
+                        KEY_SETUP_BANNER_DISMISSED, DEFAULT_SETUP_BANNER_DISMISSED);
+                cacheLoaded = true;
+            } catch (Throwable t) {
+                logAndRecordError("settings.refreshCache", t);
+            }
+        }
     }
 
-    public static void setEnabled(Context context, boolean enabled) {
-        writeBoolean(context, KEY_ENABLED, enabled);
+    static void resetCacheForTests() {
+        synchronized (CACHE_LOCK) {
+            cachedPrefs = null;
+            cacheLoaded = false;
+            enabled = DEFAULT_ENABLED;
+            autocorrectEnabled = DEFAULT_AUTOCORRECT_ENABLED;
+            swipeEnabled = DEFAULT_SWIPE_ENABLED;
+            multiAutoccEnabled = DEFAULT_MULTI_AUTOCC_ENABLED;
+            neurocorrectEnabled = DEFAULT_NEUROCORRECT_ENABLED;
+            setupBannerDismissed = DEFAULT_SETUP_BANNER_DISMISSED;
+        }
+    }
+
+    public static boolean isEnabled(Context context) {
+        ensureCacheLoaded(context);
+        return enabled;
+    }
+
+    public static void setEnabled(Context context, boolean value) {
+        enabled = value;
+        writeBoolean(context, KEY_ENABLED, value);
     }
 
     public static boolean isAutocorrectEnabled(Context context) {
-        return readBoolean(context, KEY_AUTOCORRECT_ENABLED, DEFAULT_AUTOCORRECT_ENABLED);
+        ensureCacheLoaded(context);
+        return autocorrectEnabled;
     }
 
-    public static void setAutocorrectEnabled(Context context, boolean enabled) {
-        writeBoolean(context, KEY_AUTOCORRECT_ENABLED, enabled);
+    public static void setAutocorrectEnabled(Context context, boolean value) {
+        autocorrectEnabled = value;
+        writeBoolean(context, KEY_AUTOCORRECT_ENABLED, value);
     }
 
     public static boolean isSwipeEnabled(Context context) {
-        return readBoolean(context, KEY_SWIPE_ENABLED, DEFAULT_SWIPE_ENABLED);
+        ensureCacheLoaded(context);
+        return swipeEnabled;
     }
 
-    public static void setSwipeEnabled(Context context, boolean enabled) {
-        writeBoolean(context, KEY_SWIPE_ENABLED, enabled);
+    public static void setSwipeEnabled(Context context, boolean value) {
+        swipeEnabled = value;
+        writeBoolean(context, KEY_SWIPE_ENABLED, value);
     }
 
     public static boolean isMultiAutoccEnabled(Context context) {
-        return readBoolean(context, KEY_MULTI_AUTOCC_ENABLED, DEFAULT_MULTI_AUTOCC_ENABLED);
+        ensureCacheLoaded(context);
+        return multiAutoccEnabled;
     }
 
-    public static void setMultiAutoccEnabled(Context context, boolean enabled) {
-        writeBoolean(context, KEY_MULTI_AUTOCC_ENABLED, enabled);
+    public static void setMultiAutoccEnabled(Context context, boolean value) {
+        multiAutoccEnabled = value;
+        writeBoolean(context, KEY_MULTI_AUTOCC_ENABLED, value);
     }
 
     public static boolean isNeurocorrectEnabled(Context context) {
-        return readBoolean(context, KEY_NEUROCORRECT_ENABLED, DEFAULT_NEUROCORRECT_ENABLED);
+        ensureCacheLoaded(context);
+        return neurocorrectEnabled;
     }
 
-    public static void setNeurocorrectEnabled(Context context, boolean enabled) {
-        writeBoolean(context, KEY_NEUROCORRECT_ENABLED, enabled);
+    public static void setNeurocorrectEnabled(Context context, boolean value) {
+        neurocorrectEnabled = value;
+        writeBoolean(context, KEY_NEUROCORRECT_ENABLED, value);
     }
 
     public static boolean isSetupBannerDismissed(Context context) {
-        return readBoolean(context, KEY_SETUP_BANNER_DISMISSED, DEFAULT_SETUP_BANNER_DISMISSED);
+        ensureCacheLoaded(context);
+        return setupBannerDismissed;
     }
 
     public static void setSetupBannerDismissed(Context context, boolean dismissed) {
+        setupBannerDismissed = dismissed;
         writeBoolean(context, KEY_SETUP_BANNER_DISMISSED, dismissed);
     }
 
-    private static boolean readBoolean(Context context, String key, boolean defaultValue) {
-        try {
-            SharedPreferences prefs = preferencesOrNull(context);
-            if (prefs == null) {
-                return defaultValue;
-            }
-            return prefs.getBoolean(key, defaultValue);
-        } catch (Throwable t) {
-            logAndRecordError("settings.read:" + key, t);
-            return defaultValue;
+    private static void ensureCacheLoaded(Context context) {
+        if (cacheLoaded) {
+            return;
         }
+        if (context == null && cachedPrefs == null) {
+            return;
+        }
+        refreshCache(context);
     }
 
     private static void writeBoolean(Context context, String key, boolean value) {
         try {
-            SharedPreferences prefs = preferencesOrNull(context);
+            SharedPreferences prefs = cachedPrefs;
+            if (prefs == null && context != null) {
+                synchronized (CACHE_LOCK) {
+                    prefs = getOrResolvePreferencesLocked(context);
+                }
+            }
             if (prefs != null) {
                 prefs.edit().putBoolean(key, value).apply();
             }
         } catch (Throwable t) {
             logAndRecordError("settings.write:" + key, t);
         }
+    }
+
+    private static SharedPreferences getOrResolvePreferencesLocked(Context context) {
+        SharedPreferences prefs = cachedPrefs;
+        if (prefs != null) {
+            return prefs;
+        }
+        prefs = preferencesOrNull(context);
+        if (prefs != null) {
+            cachedPrefs = prefs;
+        }
+        return prefs;
     }
 
     private static SharedPreferences preferencesOrNull(Context context) {
