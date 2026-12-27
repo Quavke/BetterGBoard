@@ -1794,11 +1794,12 @@ public final class YandexT9InputController {
         if (key.kind == GboardKeyLayoutInspector.KeyKind.LETTER) {
             // Zero-lag pass-through: resolve release key, update RAM state, enqueue async query!
             GboardKeyLayoutInspector.KeyInfo releaseKey = layout.findKeyAt(x, y);
-            GboardKeyLayoutInspector.KeyInfo effectiveKey =
-                    (releaseKey != null && releaseKey.kind == GboardKeyLayoutInspector.KeyKind.LETTER)
-                            ? releaseKey
-                            : key;
-            handleLetterTapOptimistic(effectiveKey, x, y, eventTimeMs, layout, editor);
+            boolean useReleaseKey = releaseKey != null
+                    && releaseKey.kind == GboardKeyLayoutInspector.KeyKind.LETTER;
+            GboardKeyLayoutInspector.KeyInfo effectiveKey = useReleaseKey ? releaseKey : key;
+            float tapX = useReleaseKey ? x : track.downX;
+            float tapY = useReleaseKey ? y : track.downY;
+            handleLetterTapOptimistic(effectiveKey, tapX, tapY, eventTimeMs, layout, editor);
             return false;
         }
 
@@ -1978,9 +1979,10 @@ public final class YandexT9InputController {
             currentWordGen = wordGeneration;
             currentComposingSeq = composingSeq;
             typedNow = composingWord.toString();
-            tapPointsSnapshot = editorPrefixAttached
-                    ? Collections.<YandexT9ProtoModels.TouchPoint>emptyList()
-                    : new ArrayList<>(composingTapPoints);
+            tapPointsSnapshot = (!editorPrefixAttached
+                    && composingTapPoints.size() == typedNow.length())
+                    ? new ArrayList<>(composingTapPoints)
+                    : Collections.<YandexT9ProtoModels.TouchPoint>emptyList();
             pkgName = activeEditorField != null ? activeEditorField.packageName : "";
             capMode = computeCapMode(typedNow, userCapsLock || fieldCapChars);
             suppressAc = suppressAutocorrectForCurrentWord;
@@ -2136,7 +2138,7 @@ public final class YandexT9InputController {
                         composingWord.append(undo.rawWord);
                         composingTapPoints.clear();
                         composingWasSwipe = false;
-                        editorPrefixAttached = false;
+                        editorPrefixAttached = !undo.rawWord.isEmpty();
                         reverifyPrefixOnNextTap = false;
                         mayHaveUntrackedEditorPrefix = false;
                         suppressAutocorrectForCurrentWord = true;
@@ -2155,7 +2157,8 @@ public final class YandexT9InputController {
                     enqueueCoalescingQuery(sessionGen, currentWordGen, currentComposingSeq,
                             layout.locale, undo.rawWord,
                             Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
-                            pkgName, capMode, true, true, false, false, false, editor);
+                            pkgName, capMode, true, true, false, false,
+                            !undo.rawWord.isEmpty(), editor);
                     return true;
                 }
             }
@@ -2217,9 +2220,10 @@ public final class YandexT9InputController {
                     tapPointsSnapshot = Collections.emptyList();
                 } else {
                     composingSeq++;
-                    tapPointsSnapshot = editorPrefixAttached
-                            ? Collections.<YandexT9ProtoModels.TouchPoint>emptyList()
-                            : new ArrayList<>(composingTapPoints);
+                    tapPointsSnapshot = (!editorPrefixAttached
+                            && composingTapPoints.size() == remaining.length())
+                            ? new ArrayList<>(composingTapPoints)
+                            : Collections.<YandexT9ProtoModels.TouchPoint>emptyList();
                     boolean fieldCapChars = activeEditorField != null
                             && activeEditorField.isCapCharacters();
                     capMode = computeCapMode(remaining, userCapsLock || fieldCapChars);

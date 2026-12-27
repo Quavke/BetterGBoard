@@ -1623,24 +1623,30 @@ public final class YandexT9InputStateMachineTest {
 
     @Test
     public void testCrossLayoutRemapperAndInspectorControlClassification() {
-        // Bijective 26-letter RU <-> EN remapping with exact case preservation
-        assertEquals("Hello", YandexT9Engine.remapCrossLayout("Руддщ", "ru", "en"));
-        assertEquals("HELLO", YandexT9Engine.remapCrossLayout("РУДДЩ", "ru", "en"));
-        assertEquals("hello", YandexT9Engine.remapCrossLayout("руддщ", "ru", "en"));
-        assertEquals("привет", YandexT9Engine.remapCrossLayout("ghbdtn", "en", "ru"));
-        assertEquals("Привет", YandexT9Engine.remapCrossLayout("Ghbdtn", "en", "ru"));
-        assertEquals("ПРИВЕТ", YandexT9Engine.remapCrossLayout("GHBDTN", "en", "ru"));
-        assertEquals("как", YandexT9Engine.remapCrossLayout("rfr", "en", "ru"));
-        assertEquals("дела", YandexT9Engine.remapCrossLayout("ltkf", "en", "ru"));
+        // Canonical mobile Gboard 11-11-9 RU <-> 10-9-7 EN remapping with exact case preservation
+        assertEquals("Hello", YandexT9Engine.remapCrossLayout("Оужжз", "ru", "en"));
+        assertEquals("HELLO", YandexT9Engine.remapCrossLayout("ОУЖЖЗ", "ru", "en"));
+        assertEquals("hello", YandexT9Engine.remapCrossLayout("оужжз", "ru", "en"));
+        assertEquals("привет", YandexT9Engine.remapCrossLayout("fgvstb", "en", "ru"));
+        assertEquals("Привет", YandexT9Engine.remapCrossLayout("Fgvstb", "en", "ru"));
+        assertEquals("ПРИВЕТ", YandexT9Engine.remapCrossLayout("FGVSTB", "en", "ru"));
+        assertEquals("как", YandexT9Engine.remapCrossLayout("rdr", "en", "ru"));
+        assertEquals("дела", YandexT9Engine.remapCrossLayout("ktjd", "en", "ru"));
+        assertEquals("хорошо", YandexT9Engine.remapCrossLayout("phghuh", "en", "ru"));
+        assertEquals("спасибо", YandexT9Engine.remapCrossLayout("xfdxvmh", "en", "ru"));
+        assertEquals("пожалуйста", YandexT9Engine.remapCrossLayout("fhldjeqxbd", "en", "ru"));
+        assertEquals("please", YandexT9Engine.remapCrossLayout("хжуыву", "ru", "en"));
+        assertEquals("sorry", YandexT9Engine.remapCrossLayout("взккг", "ru", "en"));
+        assertEquals("lvoyn", YandexT9Engine.remapCrossLayout("жизнь", "ru", "en"));
+        assertEquals("tjrd", YandexT9Engine.remapCrossLayout("ёлка", "ru", "en"));
 
-        // Non-bijective guard: ж/х/ъ/э/б/ю/ё, digits, punctuation, wrong script, unsupported locales -> null
-        assertNull(YandexT9Engine.remapCrossLayout("жизнь", "ru", "en"));
-        assertNull(YandexT9Engine.remapCrossLayout("ёлка", "ru", "en"));
+        // Fail-closed guard: digits, punctuation, wrong script, unsupported locales, empty -> null
         assertNull(YandexT9Engine.remapCrossLayout("привет!", "ru", "en"));
         assertNull(YandexT9Engine.remapCrossLayout("hello1", "en", "ru"));
         assertNull(YandexT9Engine.remapCrossLayout("hello", "ru", "en"));
         assertNull(YandexT9Engine.remapCrossLayout("привет", "en", "ru"));
         assertNull(YandexT9Engine.remapCrossLayout("hallo", "de", "en"));
+        assertNull(YandexT9Engine.remapCrossLayout("привіт", "uk", "en"));
         assertNull(YandexT9Engine.remapCrossLayout("", "ru", "en"));
 
         // P2 #12: Wide bottom-row Enter and Shift must NOT be misclassified as Spacebar
@@ -2862,6 +2868,153 @@ public final class YandexT9InputStateMachineTest {
                 YandexT9Diagnostics.formatSummary().contains("asyncDrops=2"));
     }
 
+    @Test
+    public void testUndoAutocorrectPreventsMisalignedPartialTapPointsOnSubsequentTap() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "com.example.chat"),
+                false);
+
+        long t = 1000L;
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 0, "", null),
+                        new YandexT9ProtoModels.SuggestionItem("привт", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        for (String ch : new String[]{"п", "р", "и", "в", "т"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 50L;
+        }
+        assertEquals(5, engine.lastQueryPointCount);
+
+        // Space autocorrects "привт" -> "привет "
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(spaceKey);
+        assertNotNull(bsKey);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привет ", editor.getFullText());
+
+        // 1-tap Backspace undoes autocorrect back to "привт" and marks editorPrefixAttached=true
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 30L));
+        t += 100L;
+        assertEquals("привт", editor.getFullText());
+        assertEquals("привт", controller.getComposingWord());
+        assertEquals("Undo-autocorrect query must pass empty tapPoints", 0, engine.lastQueryPointCount);
+
+        // Subsequent letter tap after undo MUST NOT append partial tapPoints (0 < size < len)!
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "е", "е", t));
+        t += 50L;
+        assertEquals("привте", controller.getComposingWord());
+        assertEquals("привте", engine.queriedInputs.get(engine.queriedInputs.size() - 1));
+        assertEquals("Subsequent tap after undo-autocorrect must keep tapPoints empty, never 1",
+                0, engine.lastQueryPointCount);
+
+        // Another tap stays empty too
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "к", "к", t));
+        t += 50L;
+        assertEquals("привтек", controller.getComposingWord());
+        assertEquals(0, engine.lastQueryPointCount);
+
+        // Commit via Space, then start a brand-new word -> normal tapPoints collection resumes!
+        engine.nextQueryResult = YandexT9ProtoModels.SuggestionsResult.empty();
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        t += 100L;
+
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "д", "д", t));
+        t += 50L;
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor, "а", "а", t));
+        assertEquals("да", controller.getComposingWord());
+        assertEquals("New word after committing undone word must resume normal aligned tapPoints",
+                2, engine.lastQueryPointCount);
+    }
+
+    @Test
+    public void testLetterTapLiftingOntoNonLetterControlKeyRecordsDownKeyCoordinates() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "com.example.chat"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo keyI = findKeyByText(ruLayout, "и");
+        GboardKeyLayoutInspector.KeyInfo keyP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo keyR = findKeyByText(ruLayout, "р");
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(keyI);
+        assertNotNull(keyP);
+        assertNotNull(keyR);
+        assertNotNull(spaceKey);
+
+        // 1. Press letter 'и' at its center, lift off-band onto Spacebar (non-letter control key).
+        //    Must commit downKey 'и' WITH downKey's coordinates (NOT Spacebar's Y coordinate!).
+        float downX = keyI.centerX();
+        float downY = keyI.centerY();
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN, 0, downX, downY, 1000L));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), 1040L));
+        editor.commitText("и", 1);
+
+        assertEquals("и", controller.getComposingWord());
+        assertEquals(1, engine.lastQueryPoints.size());
+        assertEquals("Off-key lift onto Spacebar must preserve downX",
+                Math.round(downX), engine.lastQueryPoints.get(0).x);
+        assertEquals("Off-key lift onto Spacebar must preserve downY",
+                Math.round(downY), engine.lastQueryPoints.get(0).y);
+
+        // 2. Press letter 'п' and lift on adjacent letter 'р' (releaseKey.kind == LETTER):
+        //    must still resolve to releaseKey 'р' WITH release coordinates.
+        float relX = keyR.centerX();
+        float relY = keyR.centerY();
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, keyP.centerX(), keyP.centerY(), 1100L));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, relX, relY, 1140L));
+        editor.commitText("р", 1);
+
+        assertEquals("ир", controller.getComposingWord());
+        assertEquals(2, engine.lastQueryPoints.size());
+        assertEquals(Math.round(relX), engine.lastQueryPoints.get(1).x);
+        assertEquals(Math.round(relY), engine.lastQueryPoints.get(1).y);
+    }
+
     // ---- Test Helpers ----
 
     private static List<Integer> codePointsOf(String text) {
@@ -3131,6 +3284,7 @@ public final class YandexT9InputStateMachineTest {
         int queryCount;
         boolean lastQueryWasSwipe;
         int lastQueryPointCount;
+        List<YandexT9ProtoModels.TouchPoint> lastQueryPoints = Collections.emptyList();
         int lastCapMode;
         boolean lastAutocorrectEnabled = true;
         String lastAcceptedRecord = "";
@@ -3196,6 +3350,9 @@ public final class YandexT9InputStateMachineTest {
                 queriedInputs.add(typedInput != null ? typedInput : "");
                 lastQueryWasSwipe = isSwipe;
                 lastQueryPointCount = points != null ? points.size() : 0;
+                lastQueryPoints = points != null
+                        ? new ArrayList<>(points)
+                        : Collections.<YandexT9ProtoModels.TouchPoint>emptyList();
                 lastCapMode = capitalizationMode;
                 lastAutocorrectEnabled = autocorrectEnabled;
             }

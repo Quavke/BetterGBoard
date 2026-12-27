@@ -5,7 +5,9 @@ import android.util.Log;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,8 +42,45 @@ public final class YandexT9Engine {
     private static final int SELFTEST_WIDTH = 1080;
     private static final int SELFTEST_HEIGHT = 720;
     private static final int SELFTEST_KEY_HEIGHT = 140;
-    private static final String EN_BIJECTIVE_ALPHABET = "qwertyuiopasdfghjklzxcvbnm";
-    private static final String RU_BIJECTIVE_ALPHABET = "йцукенгшщзфывапролдячсмить";
+    private static final int SELFTEST_RU_KEY_WIDTH = 83;
+    private static final int SELFTEST_EN_KEY_WIDTH = 91;
+
+    // Canonical mobile Gboard 10-9-7 (EN) <-> 11-11-9 (RU) nearest-center fallback maps.
+    private static final String EN_MOBILE_SOURCE = "qwertyuiopasdfghjklzxcvbnm";
+    private static final String EN_TO_RU_MOBILE_TARGET = "йцукегшщзхывапролджчсмитьб";
+    private static final String RU_MOBILE_SOURCE = "йцукеёнгшщзхфывапролджэячсмитьъбю";
+    private static final String RU_TO_EN_MOBILE_TARGET = "qwerttyyuiopaasdfghjkllzzxcvbnnmm";
+
+    // Proportional mobile Gboard row templates matching real 11-11-9 RU and 10-9-7 EN layouts.
+    private static final String[] RU_MOBILE_ROWS = {
+            "йцукенгшщзх",
+            "фывапролджэ",
+            "ячсмитьбю"
+    };
+    private static final float[] RU_MOBILE_ROW_LEFT = {0.0055f, 0.0055f, 0.115f};
+    private static final float[] RU_MOBILE_ROW_RIGHT = {0.9945f, 0.9945f, 0.885f};
+
+    private static final String[] EN_MOBILE_ROWS = {
+            "qwertyuiop",
+            "asdfghjkl",
+            "zxcvbnm"
+    };
+    private static final float[] EN_MOBILE_ROW_LEFT = {0.005f, 0.0545f, 0.1535f};
+    private static final float[] EN_MOBILE_ROW_RIGHT = {0.995f, 0.9455f, 0.8465f};
+
+    private static final float MOBILE_KEY_WIDTH_FILL_RATIO = 0.85f;
+    private static final float COMPAT_WIDTH_TOLERANCE_RATIO = 0.02f;
+    private static final float COMPAT_HEIGHT_TOLERANCE_RATIO = 0.05f;
+    private static final float COMPAT_BAND_TOLERANCE_RATIO = 0.05f;
+    private static final float COMPAT_SPLIT_GAP_TOLERANCE_RATIO = 0.10f;
+    private static final float ONE_HANDED_PADDING_THRESHOLD_RATIO = 0.03f;
+    private static final float SPLIT_GAP_THRESHOLD_RATIO = 1.25f;
+    private static final float STRETCHED_OUTER_KEY_RATIO = 1.25f;
+    private static final int MIN_LETTER_KEYS_FOR_GRID = 20;
+    private static final int MIN_KEYS_PER_LETTER_ROW = 5;
+    private static final float SPATIAL_ROW_WEIGHT = 2.5f;
+    private static final float SPATIAL_Y_MARGIN_RATIO = 0.35f;
+    private static final float SPATIAL_X_MARGIN_RATIO = 0.5f;
 
     interface NativeOps {
         void loadLibrary(File nativeLibDir);
@@ -191,7 +230,52 @@ public final class YandexT9Engine {
         }
     }
 
-    private static final class CachedLayoutGeometry {
+    static final class RowBand {
+        final int y;
+        final int height;
+        final float centerY;
+        final int keyCount;
+        final int minX;
+        final int maxX;
+        final float typicalKeyWidth;
+        final float minVisualCenterX;
+        final float maxVisualCenterX;
+        final boolean hasSplitGap;
+        final int splitGapLeft;
+        final int splitGapRight;
+        final List<YandexT9ProtoModels.KeyRect> keys;
+
+        RowBand(
+                int y,
+                int height,
+                float centerY,
+                int minX,
+                int maxX,
+                float typicalKeyWidth,
+                float minVisualCenterX,
+                float maxVisualCenterX,
+                boolean hasSplitGap,
+                int splitGapLeft,
+                int splitGapRight,
+                List<YandexT9ProtoModels.KeyRect> keys
+        ) {
+            this.y = y;
+            this.height = height;
+            this.centerY = centerY;
+            this.keys = Collections.unmodifiableList(new ArrayList<>(keys));
+            this.keyCount = this.keys.size();
+            this.minX = minX;
+            this.maxX = maxX;
+            this.typicalKeyWidth = Math.max(1f, typicalKeyWidth);
+            this.minVisualCenterX = minVisualCenterX;
+            this.maxVisualCenterX = maxVisualCenterX;
+            this.hasSplitGap = hasSplitGap;
+            this.splitGapLeft = splitGapLeft;
+            this.splitGapRight = splitGapRight;
+        }
+    }
+
+    static final class CachedLayoutGeometry {
         final String layoutId;
         final int width;
         final int height;
@@ -199,6 +283,17 @@ public final class YandexT9Engine {
         final int mostCommonKeyHeight;
         final int keysHash;
         final List<YandexT9ProtoModels.KeyRect> keys;
+        final List<YandexT9ProtoModels.KeyRect> letterKeys;
+        final List<RowBand> letterRows;
+        final int letterLeft;
+        final int letterRight;
+        final int letterTop;
+        final int letterBottom;
+        final float avgRowHeight;
+        final float typicalKeyWidth;
+        final boolean hasSplitGap;
+        final float splitGapCenterX;
+        final float splitGapWidth;
 
         CachedLayoutGeometry(
                 String layoutId,
@@ -216,6 +311,103 @@ public final class YandexT9Engine {
             this.mostCommonKeyHeight = mostCommonKeyHeight;
             this.keysHash = keysHash;
             this.keys = Collections.unmodifiableList(new ArrayList<>(keys));
+
+            List<YandexT9ProtoModels.KeyRect> letters = new ArrayList<>(keys.size());
+            for (int i = 0; i < keys.size(); i++) {
+                YandexT9ProtoModels.KeyRect k = keys.get(i);
+                if (k != null && k.width > 0 && k.height > 0
+                        && k.charCode > 0 && Character.isLetter(k.charCode)) {
+                    letters.add(k);
+                }
+            }
+            this.letterKeys = Collections.unmodifiableList(letters);
+            this.typicalKeyWidth = computeMedianKeyWidth(letters, mostCommonKeyWidth);
+
+            List<RowBand> detectedRows = clusterLetterRows(letters);
+            this.letterRows = Collections.unmodifiableList(detectedRows);
+            if (detectedRows.isEmpty()) {
+                this.letterLeft = 0;
+                this.letterRight = Math.max(0, width);
+                this.letterTop = 0;
+                this.letterBottom = 0;
+                this.avgRowHeight = Math.max(1f, (float) mostCommonKeyHeight);
+                this.hasSplitGap = false;
+                this.splitGapCenterX = 0f;
+                this.splitGapWidth = 0f;
+            } else {
+                int minLeft = Integer.MAX_VALUE;
+                int maxRight = Integer.MIN_VALUE;
+                int minTop = Integer.MAX_VALUE;
+                int maxBottom = Integer.MIN_VALUE;
+                float rowHeightSum = 0f;
+                boolean splitDetected = false;
+                float splitCenterSum = 0f;
+                float splitWidthSum = 0f;
+                int splitRowCount = 0;
+                for (int i = 0; i < detectedRows.size(); i++) {
+                    RowBand band = detectedRows.get(i);
+                    if (band.minX < minLeft) {
+                        minLeft = band.minX;
+                    }
+                    if (band.maxX > maxRight) {
+                        maxRight = band.maxX;
+                    }
+                    if (band.y < minTop) {
+                        minTop = band.y;
+                    }
+                    int bottom = band.y + band.height;
+                    if (bottom > maxBottom) {
+                        maxBottom = bottom;
+                    }
+                    rowHeightSum += band.height;
+                    if (band.hasSplitGap) {
+                        splitDetected = true;
+                        splitCenterSum += (band.splitGapLeft + band.splitGapRight) * 0.5f;
+                        splitWidthSum += (band.splitGapRight - band.splitGapLeft);
+                        splitRowCount++;
+                    }
+                }
+                this.letterLeft = minLeft;
+                this.letterRight = maxRight;
+                this.letterTop = minTop;
+                this.letterBottom = maxBottom;
+                this.avgRowHeight = Math.max(1f, rowHeightSum / detectedRows.size());
+                this.hasSplitGap = splitDetected;
+                this.splitGapCenterX = splitRowCount > 0 ? (splitCenterSum / splitRowCount) : 0f;
+                this.splitGapWidth = splitRowCount > 0 ? (splitWidthSum / splitRowCount) : 0f;
+            }
+        }
+    }
+
+    private static final class CachedCompanionLayout {
+        final ProximityKey sourceKey;
+        final CachedLayoutGeometry synthesizedGeometry;
+        final long handle;
+
+        CachedCompanionLayout(
+                ProximityKey sourceKey,
+                CachedLayoutGeometry synthesizedGeometry,
+                long handle
+        ) {
+            this.sourceKey = sourceKey;
+            this.synthesizedGeometry = synthesizedGeometry;
+            this.handle = handle;
+        }
+    }
+
+    static final class CompanionResolution {
+        final CachedLayoutGeometry geometry;
+        final long proximityHandle;
+        final boolean borrowedFromPrimaryCache;
+
+        CompanionResolution(
+                CachedLayoutGeometry geometry,
+                long proximityHandle,
+                boolean borrowedFromPrimaryCache
+        ) {
+            this.geometry = geometry;
+            this.proximityHandle = proximityHandle;
+            this.borrowedFromPrimaryCache = borrowedFromPrimaryCache;
         }
     }
 
@@ -250,7 +442,7 @@ public final class YandexT9Engine {
     private final ConcurrentHashMap<String, Boolean> openedLocalesFast = new ConcurrentHashMap<>();
     private final Map<String, CachedProximity> proximityCache = new LinkedHashMap<>();
     private final Map<String, CachedLayoutGeometry> layoutGeometries = new LinkedHashMap<>();
-    private final Map<String, CachedProximity> companionProximityCache = new LinkedHashMap<>();
+    private final Map<String, CachedCompanionLayout> companionProximityCache = new LinkedHashMap<>();
     private final Map<String, Boolean> duplicateCharProbeCache =
             new BoundedProbeCache(MAX_PROBE_CACHE_ENTRIES);
 
@@ -428,7 +620,7 @@ public final class YandexT9Engine {
                     keysHash
             );
             synchronized (lock) {
-                layoutGeometries.put(lang, new CachedLayoutGeometry(
+                CachedLayoutGeometry newGeom = new CachedLayoutGeometry(
                         resolvedLayoutId,
                         width,
                         height,
@@ -436,22 +628,21 @@ public final class YandexT9Engine {
                         mostCommonKeyHeight,
                         keysHash,
                         keys
-                ));
+                );
+                layoutGeometries.put(lang, newGeom);
+                String companion = companionBilingualLocale(lang);
+
                 CachedProximity existing = proximityCache.get(lang);
                 if (existing != null && existing.handle != 0L && newKey.equals(existing.key)) {
+                    evictCompatibleReverseCompanionLocked(companion, lang, newGeom);
                     return;
                 }
                 if (existing != null && existing.handle != 0L) {
                     releaseProximityHandleQuietly(existing.handle);
                     proximityCache.remove(lang);
                 }
-                String companion = companionBilingualLocale(lang);
                 if (companion != null) {
-                    String compCacheKey = companionProximityCacheKey(lang, companion);
-                    CachedProximity oldComp = companionProximityCache.remove(compCacheKey);
-                    if (oldComp != null && oldComp.handle != 0L) {
-                        releaseProximityHandleQuietly(oldComp.handle);
-                    }
+                    evictCompanionCacheEntryLocked(companionProximityCacheKey(lang, companion));
                 }
                 byte[] descPayload = YandexT9ProtoModels.encodeKeyboardDescription(
                         lang,
@@ -467,6 +658,7 @@ public final class YandexT9Engine {
                 YandexT9Diagnostics.recordProximity(lang, newHandle, keys.size());
                 if (newHandle != 0L) {
                     proximityCache.put(lang, new CachedProximity(newKey, newHandle));
+                    evictCompatibleReverseCompanionLocked(companion, lang, newGeom);
                 } else {
                     safeLogWarn("createProximityInfo returned handle=0 for " + lang);
                 }
@@ -524,7 +716,8 @@ public final class YandexT9Engine {
                 return querySuggestionsWithProximityLocked(
                         lang,
                         proximityHandle,
-                        0L,
+                        null,
+                        null,
                         typedInput,
                         points,
                         prevWords,
@@ -544,10 +737,10 @@ public final class YandexT9Engine {
     }
 
     /**
-     * Pure-Java bijective 26-letter ЙЦУКЕН ↔ QWERTY cross-layout remapper preserving per-character
-     * case. Returns {@code null} for unsupported locale pairs or if any character falls outside the
-     * 26-letter bijective map (so Russian letters like ж/х/ъ/э/б/ю/ё, digits, or punctuation are
-     * never garbled).
+     * Pure-Java canonical mobile Gboard (11-11-9 RU ↔ 10-9-7 EN) nearest-center cross-layout
+     * remapper preserving per-character case. Used as the touchless fallback when layout
+     * geometries have not been synced yet. Returns {@code null} for unsupported locale pairs or
+     * if any character falls outside the source alphabet.
      */
     public static String remapCrossLayout(String input, String fromLocale, String toLocale) {
         if (input == null || input.isEmpty()) {
@@ -558,11 +751,11 @@ public final class YandexT9Engine {
         String sourceAlphabet;
         String targetAlphabet;
         if ("ru".equals(from) && "en".equals(to)) {
-            sourceAlphabet = RU_BIJECTIVE_ALPHABET;
-            targetAlphabet = EN_BIJECTIVE_ALPHABET;
+            sourceAlphabet = RU_MOBILE_SOURCE;
+            targetAlphabet = RU_TO_EN_MOBILE_TARGET;
         } else if ("en".equals(from) && "ru".equals(to)) {
-            sourceAlphabet = EN_BIJECTIVE_ALPHABET;
-            targetAlphabet = RU_BIJECTIVE_ALPHABET;
+            sourceAlphabet = EN_MOBILE_SOURCE;
+            targetAlphabet = EN_TO_RU_MOBILE_TARGET;
         } else {
             return null;
         }
@@ -585,7 +778,8 @@ public final class YandexT9Engine {
     private YandexT9ProtoModels.SuggestionsResult querySuggestionsWithProximityLocked(
             String lang,
             long proximityHandle,
-            long companionProximityOverride,
+            CachedLayoutGeometry activeGeometryOverride,
+            CompanionResolution companionOverride,
             String typedInput,
             List<YandexT9ProtoModels.TouchPoint> points,
             List<String> prevWords,
@@ -615,6 +809,10 @@ public final class YandexT9Engine {
             return verbatimOnly;
         }
         List<YandexT9ProtoModels.TouchPoint> boundedPoints = boundPoints(points);
+        // Tap-point alignment invariant: never pass misaligned tap Points to JNI TGeometryFeature.
+        List<YandexT9ProtoModels.TouchPoint> queryPoints = isSwipe
+                ? boundedPoints
+                : alignTapPoints(boundedPoints, safeInput);
         List<YandexT9ProtoModels.WordInfo> prevWordsInfo =
                 buildPrevWordsInfo(prevWords, startOfSentence);
         List<Integer> optionsArray = YandexT9ProtoModels.buildOptionsArray(
@@ -630,7 +828,7 @@ public final class YandexT9Engine {
                 lang,
                 proximityHandle,
                 safeInput,
-                boundedPoints,
+                queryPoints,
                 prevWordsInfo,
                 optionsArray,
                 packageName,
@@ -641,10 +839,12 @@ public final class YandexT9Engine {
         if (!isSwipe && safeInput.length() >= 3 && isMultiAutoccEnabled()) {
             YandexT9ProtoModels.SuggestionsResult crossLayoutResult = tryCrossLayoutFallbackLocked(
                     lang,
+                    proximityHandle,
                     safeInput,
                     primaryResult,
-                    companionProximityOverride,
-                    boundedPoints,
+                    activeGeometryOverride,
+                    companionOverride,
+                    queryPoints,
                     prevWordsInfo,
                     optionsArray,
                     packageName,
@@ -718,9 +918,11 @@ public final class YandexT9Engine {
 
     private YandexT9ProtoModels.SuggestionsResult tryCrossLayoutFallbackLocked(
             String activeLang,
+            long primaryProximityHandle,
             String typedInput,
             YandexT9ProtoModels.SuggestionsResult primaryResult,
-            long companionProximityOverride,
+            CachedLayoutGeometry activeGeometryOverride,
+            CompanionResolution companionOverride,
             List<YandexT9ProtoModels.TouchPoint> boundedPoints,
             List<YandexT9ProtoModels.WordInfo> prevWordsInfo,
             List<Integer> optionsArray,
@@ -737,20 +939,36 @@ public final class YandexT9Engine {
             return null;
         }
         // Layer 1: Never override a confident active-locale autocorrect or strong active-locale
-        // word/prefix/morphological match (e.g. "последние" vs "последний", "сфе" vs "сфера").
-        // Separate bare verbatim echoes (e.g. primary echoing OOV "руддщ", "ctujlyz", or
-        // ["ghbdtn", "gbs"]) from real primary evidence so genuine RU<->EN recovery isn't blocked.
+        // word/prefix/morphological match (e.g. "последние" vs "последний", "мыт" vs "мыть").
+        // Separate bare verbatim echoes (e.g. primary echoing OOV "оужжз", "phghuh", or
+        // ["fgvstb", "gbs"]) from real primary evidence so genuine RU<->EN recovery isn't blocked.
         if (primaryResult.willAutocorrect) {
             return null;
         }
         String typedLower = typedInput.toLowerCase(Locale.ROOT);
-        int primaryMatchKind = classifyPrimaryMatch(primaryResult.suggestions, typedLower);
+        int primaryMatchKind = classifyPrimaryMatch(primaryResult.suggestions, typedLower, activeLang);
         if (primaryMatchKind == PRIMARY_MATCH_STRONG_REAL) {
             return null;
         }
         boolean primaryHadBareEcho = (primaryMatchKind == PRIMARY_MATCH_BARE_ECHO_ONLY);
-        String remapped = remapCrossLayout(typedInput, activeLang, companion);
-        if (remapped == null || remapped.isEmpty()) {
+        if (!isAllLetters(typedInput)) {
+            return null;
+        }
+
+        List<YandexT9ProtoModels.TouchPoint> alignedPoints = alignTapPoints(boundedPoints, typedInput);
+        CachedLayoutGeometry activeGeom = activeGeometryOverride != null
+                ? activeGeometryOverride
+                : layoutGeometries.get(activeLang);
+        // When activeGeometryOverride is provided (synthetic self-test), stay isolated from live
+        // layoutGeometries / companionProximityCache if no synthetic companion was supplied.
+        if (activeGeometryOverride != null && companionOverride == null) {
+            return null;
+        }
+        // Fast fail-closed before opening companion dictionary or synthesizing companion geometry:
+        // whenever a valid 3-row active geometry is present, every typed char (with ё->е, ъ->ь
+        // fallback) must belong to activeGeom so foreign-script / accented tokens never project.
+        if (hasValidThreeRowLetterGrid(activeGeom)
+                && !allLettersPresentInGeometry(typedInput, activeGeom)) {
             return null;
         }
         if (!openDictionaryIfNeededLocked(companion)) {
@@ -761,16 +979,46 @@ public final class YandexT9Engine {
             return null;
         }
 
-        long companionProx = companionProximityOverride != 0L
-                ? companionProximityOverride
-                : getOrCreateCompanionProximityLocked(activeLang, companion);
+        CompanionResolution companionResolution = companionOverride != null
+                ? companionOverride
+                : resolveCompanionLayoutLocked(activeLang, companion);
+        CachedLayoutGeometry compGeom = companionResolution != null
+                ? companionResolution.geometry
+                : null;
+        long companionProx = companionResolution != null
+                ? companionResolution.proximityHandle
+                : 0L;
+
+        String remapped = null;
+        List<YandexT9ProtoModels.TouchPoint> companionPoints = Collections.emptyList();
+
+        // Tier 1: Spatial touch-point projection onto real or synthesized mobile companion geometry.
+        if (!alignedPoints.isEmpty() && compGeom != null) {
+            remapped = projectTouchPointsOntoGeometry(typedInput, alignedPoints, compGeom);
+            if (remapped != null && !remapped.isEmpty()) {
+                companionPoints = alignedPoints;
+            }
+        }
+
+        // Tier 2: Touchless mobile key-center projection (or canonical mobile map when unsynced).
+        if (remapped == null || remapped.isEmpty()) {
+            companionPoints = Collections.emptyList();
+            if (activeGeom != null && compGeom != null) {
+                remapped = projectKeyCentersOntoGeometry(typedInput, activeGeom, compGeom);
+            } else {
+                remapped = remapCrossLayout(typedInput, activeLang, companion);
+            }
+        }
+        if (remapped == null || remapped.isEmpty()) {
+            return null;
+        }
 
         YandexT9ProtoModels.SuggestionsResult companionResult = querySingleDictionaryLocked(
                 secondary,
                 companion,
                 companionProx,
                 remapped,
-                boundedPoints,
+                companionPoints,
                 prevWordsInfo,
                 optionsArray,
                 packageName,
@@ -832,7 +1080,7 @@ public final class YandexT9Engine {
                             companionProx,
                             remapped,
                             remappedLower,
-                            boundedPoints,
+                            companionPoints,
                             prevWordsInfo,
                             capitalizationMode,
                             packageName,
@@ -911,13 +1159,16 @@ public final class YandexT9Engine {
         }
 
         // Lazy primary membership probe: if primary had a bare verbatim echo (which could be EITHER
-        // a real active word like "git"/"кек"/"привет" OR an OOV echo like "руддщ"/"ctujlyz"),
+        // a real active word like "git"/"кек"/"привет" OR an OOV echo like "оужжз"/"phghuh"),
         // verify active-language membership ONLY now that companion produced a candidate.
         // Active language always wins when confirmed (zero extra JNI calls on normal typing).
         if (primaryHadBareEcho) {
             OpenedDictionary primary = openedDictionaries.get(activeLang);
-            CachedProximity primaryProxCached = proximityCache.get(activeLang);
-            long primaryProx = primaryProxCached != null ? primaryProxCached.handle : 0L;
+            long primaryProx = primaryProximityHandle;
+            if (primaryProx == 0L) {
+                CachedProximity primaryProxCached = proximityCache.get(activeLang);
+                primaryProx = primaryProxCached != null ? primaryProxCached.handle : 0L;
+            }
             if (primary != null && primary.handle != 0L
                     && confirmWordViaDuplicateCharProbeLocked(
                             primary,
@@ -925,7 +1176,7 @@ public final class YandexT9Engine {
                             primaryProx,
                             typedInput,
                             typedLower,
-                            boundedPoints,
+                            alignedPoints,
                             prevWordsInfo,
                             capitalizationMode,
                             packageName,
@@ -1039,7 +1290,8 @@ public final class YandexT9Engine {
      */
     private static int classifyPrimaryMatch(
             List<YandexT9ProtoModels.SuggestionItem> suggestions,
-            String lowerInput
+            String lowerInput,
+            String activeLang
     ) {
         if (suggestions == null || suggestions.isEmpty() || lowerInput.isEmpty()) {
             return PRIMARY_MATCH_NONE;
@@ -1056,7 +1308,11 @@ public final class YandexT9Engine {
                     return PRIMARY_MATCH_STRONG_REAL;
                 }
                 sawBareEcho = true;
-            } else if (isStrongNonIdenticalActiveMatch(lowerInput, candLower)) {
+            } else if ((!item.additionalForms.isEmpty()
+                            || candLower.length() <= 4
+                            || candLower.startsWith(lowerInput)
+                            || isPlausibleTargetWord(candLower, activeLang))
+                    && isStrongNonIdenticalActiveMatch(lowerInput, candLower)) {
                 return PRIMARY_MATCH_STRONG_REAL;
             }
             for (int f = 0; f < item.additionalForms.size(); f++) {
@@ -1270,84 +1526,694 @@ public final class YandexT9Engine {
         return letters >= 2;
     }
 
-    private long getOrCreateCompanionProximityLocked(String fromLang, String toLang) {
-        CachedLayoutGeometry geom = layoutGeometries.get(fromLang);
-        if (geom == null) {
-            CachedProximity fallback = proximityCache.get(toLang);
-            return fallback != null ? fallback.handle : 0L;
+    CompanionResolution resolveCompanionLayoutForTest(String fromLang, String toLang) {
+        synchronized (lock) {
+            return resolveCompanionLayoutLocked(fromLang, toLang);
         }
-        String cacheKey = companionProximityCacheKey(fromLang, toLang);
-        String compLayoutId = geom.layoutId + "_xlat_" + toLang;
-        ProximityKey compKey = new ProximityKey(
-                toLang,
-                compLayoutId,
-                geom.width,
-                geom.height,
-                geom.mostCommonKeyWidth,
-                geom.mostCommonKeyHeight,
-                geom.keysHash
+    }
+
+    /**
+     * Resolves the companion layout geometry and native {@code ProximityInfo} handle for cross-layout
+     * projection:
+     * <ul>
+     *   <li><b>Path A (Observed real {@code toLang})</b>: reuses observed {@code toLang} geometry
+     *       and borrows {@code proximityCache.get(toLang)} directly when width, height, and 3-row
+     *       letter band are strictly geometry-compatible with active {@code fromLang}. Borrowed
+     *       primary handles are NEVER stored in {@code companionProximityCache} and NEVER released
+     *       by the companion path.</li>
+     *   <li><b>Path B (Cold-start / dimension-mismatch proportional mobile synthesis)</b>: strictly
+     *       gated to {@code ru <-> en} with a valid 3-row {@code fromLang} layout; synthesizes a
+     *       real mobile 11-11-9 RU or 10-9-7 EN grid inside {@code fromLang}'s measured vertical
+     *       row bands and caches the exclusively-owned synthesized handle in
+     *       {@code companionProximityCache}. All other locale pairs fail closed ({@code null}).</li>
+     * </ul>
+     */
+    CompanionResolution resolveCompanionLayoutLocked(String fromLang, String toLang) {
+        String fromKey = normalizeLocale(fromLang);
+        String toKey = normalizeLocale(toLang);
+        if (fromKey == null || toKey == null || fromKey.equals(toKey)) {
+            return null;
+        }
+        CachedLayoutGeometry fromGeom = layoutGeometries.get(fromKey);
+        if (fromGeom == null) {
+            return null;
+        }
+        String cacheKey = companionProximityCacheKey(fromKey, toKey);
+
+        // Path A: Observed real toLang geometry + borrowed primary proximity handle.
+        CachedLayoutGeometry observedToGeom = layoutGeometries.get(toKey);
+        CachedProximity observedToProx = proximityCache.get(toKey);
+        if (observedToGeom != null
+                && observedToProx != null
+                && observedToProx.handle != 0L
+                && isGeometryCompatible(fromGeom, observedToGeom)) {
+            evictCompanionCacheEntryLocked(cacheKey);
+            return new CompanionResolution(observedToGeom, observedToProx.handle, true);
+        }
+
+        // Path B: Cold-start / mismatched-size proportional mobile synthesis (strictly unified ru <-> en).
+        String fromBase = extractBaseLocale(fromKey);
+        String toBase = extractBaseLocale(toKey);
+        if (!isRuEnPair(fromBase, toBase)
+                || !hasValidThreeRowLetterGrid(fromGeom)
+                || fromGeom.hasSplitGap) {
+            return null;
+        }
+
+        ProximityKey sourceKey = new ProximityKey(
+                fromKey,
+                fromGeom.layoutId,
+                fromGeom.width,
+                fromGeom.height,
+                fromGeom.mostCommonKeyWidth,
+                fromGeom.mostCommonKeyHeight,
+                fromGeom.keysHash
         );
-        CachedProximity existing = companionProximityCache.get(cacheKey);
-        if (existing != null && existing.handle != 0L && compKey.equals(existing.key)) {
-            return existing.handle;
+        CachedCompanionLayout existing = companionProximityCache.get(cacheKey);
+        if (existing != null && existing.handle != 0L && sourceKey.equals(existing.sourceKey)) {
+            return new CompanionResolution(existing.synthesizedGeometry, existing.handle, false);
         }
-        if (existing != null && existing.handle != 0L) {
-            releaseProximityHandleQuietly(existing.handle);
-            companionProximityCache.remove(cacheKey);
+        if (existing != null) {
+            evictCompanionCacheEntryLocked(cacheKey);
         }
-        List<YandexT9ProtoModels.KeyRect> remappedKeys = remapKeyRects(geom.keys, fromLang, toLang);
-        if (remappedKeys.isEmpty()) {
-            return 0L;
+
+        CachedLayoutGeometry synthesizedGeom = synthesizeMobileCompanionGeometry(fromGeom, toBase);
+        if (synthesizedGeom == null || synthesizedGeom.letterKeys.isEmpty()) {
+            return null;
         }
         byte[] descPayload = YandexT9ProtoModels.encodeKeyboardDescription(
-                toLang,
-                geom.width,
-                geom.height,
-                geom.mostCommonKeyWidth,
-                geom.mostCommonKeyHeight,
-                remappedKeys,
-                compLayoutId
+                toKey,
+                synthesizedGeom.width,
+                synthesizedGeom.height,
+                synthesizedGeom.mostCommonKeyWidth,
+                synthesizedGeom.mostCommonKeyHeight,
+                synthesizedGeom.keys,
+                synthesizedGeom.layoutId
         );
         byte[] resp = nativeOps.createProximityInfo(descPayload);
         long handle = YandexT9ProtoModels.decodeProximityInfo(resp);
-        if (handle != 0L) {
-            companionProximityCache.put(cacheKey, new CachedProximity(compKey, handle));
+        if (handle == 0L) {
+            return null;
         }
-        return handle;
+        companionProximityCache.put(
+                cacheKey,
+                new CachedCompanionLayout(sourceKey, synthesizedGeom, handle)
+        );
+        return new CompanionResolution(synthesizedGeom, handle, false);
     }
 
-    private static List<YandexT9ProtoModels.KeyRect> remapKeyRects(
-            List<YandexT9ProtoModels.KeyRect> sourceKeys,
+    private void evictCompanionCacheEntryLocked(String cacheKey) {
+        CachedCompanionLayout oldComp = companionProximityCache.remove(cacheKey);
+        if (oldComp != null && oldComp.handle != 0L) {
+            releaseProximityHandleQuietly(oldComp.handle);
+        }
+    }
+
+    private void evictCompatibleReverseCompanionLocked(
             String fromLang,
-            String toLang
+            String toLang,
+            CachedLayoutGeometry newToGeom
     ) {
-        if (sourceKeys == null || sourceKeys.isEmpty()) {
+        if (fromLang == null || toLang == null || newToGeom == null) {
+            return;
+        }
+        String reverseKey = companionProximityCacheKey(fromLang, toLang);
+        if (!companionProximityCache.containsKey(reverseKey)) {
+            return;
+        }
+        CachedLayoutGeometry fromGeom = layoutGeometries.get(fromLang);
+        if (isGeometryCompatible(fromGeom, newToGeom)) {
+            evictCompanionCacheEntryLocked(reverseKey);
+        }
+    }
+
+    static boolean hasValidThreeRowLetterGrid(CachedLayoutGeometry geom) {
+        if (geom == null || geom.width <= 0 || geom.height <= 0
+                || geom.letterRows.size() != 3
+                || geom.letterKeys.size() < MIN_LETTER_KEYS_FOR_GRID) {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            RowBand band = geom.letterRows.get(i);
+            if (band.keyCount < MIN_KEYS_PER_LETTER_ROW || band.height <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isGeometryCompatible(
+            CachedLayoutGeometry active,
+            CachedLayoutGeometry candidate
+    ) {
+        if (!hasValidThreeRowLetterGrid(active) || !hasValidThreeRowLetterGrid(candidate)) {
+            return false;
+        }
+        int maxW = Math.max(active.width, candidate.width);
+        if (Math.abs(active.width - candidate.width) > maxW * COMPAT_WIDTH_TOLERANCE_RATIO) {
+            return false;
+        }
+        int maxH = Math.max(active.height, candidate.height);
+        if (Math.abs(active.height - candidate.height) > maxH * COMPAT_HEIGHT_TOLERANCE_RATIO) {
+            return false;
+        }
+        float vBandTolerance = maxH * COMPAT_BAND_TOLERANCE_RATIO;
+        if (Math.abs(active.letterTop - candidate.letterTop) > vBandTolerance
+                || Math.abs(active.letterBottom - candidate.letterBottom) > vBandTolerance) {
+            return false;
+        }
+        for (int r = 0; r < 3; r++) {
+            if (Math.abs(active.letterRows.get(r).centerY - candidate.letterRows.get(r).centerY)
+                    > vBandTolerance) {
+                return false;
+            }
+        }
+        float hBandTolerance = maxW * COMPAT_BAND_TOLERANCE_RATIO;
+        if (Math.abs(active.letterLeft - candidate.letterLeft) > hBandTolerance
+                || Math.abs(active.letterRight - candidate.letterRight) > hBandTolerance) {
+            return false;
+        }
+        if (active.hasSplitGap != candidate.hasSplitGap) {
+            return false;
+        }
+        if (active.hasSplitGap) {
+            float splitTolerance = maxW * COMPAT_SPLIT_GAP_TOLERANCE_RATIO;
+            return Math.abs(active.splitGapCenterX - candidate.splitGapCenterX) <= splitTolerance
+                    && Math.abs(active.splitGapWidth - candidate.splitGapWidth) <= splitTolerance;
+        }
+        return true;
+    }
+
+    private static boolean isRuEnPair(String fromBase, String toBase) {
+        return ("ru".equals(fromBase) && "en".equals(toBase))
+                || ("en".equals(fromBase) && "ru".equals(toBase));
+    }
+
+    private static CachedLayoutGeometry synthesizeMobileCompanionGeometry(
+            CachedLayoutGeometry fromGeom,
+            String targetBaseLocale
+    ) {
+        if (!hasValidThreeRowLetterGrid(fromGeom) || fromGeom.hasSplitGap) {
+            return null;
+        }
+        String[] rowChars;
+        float[] rowLeft;
+        float[] rowRight;
+        if ("ru".equals(targetBaseLocale)) {
+            rowChars = RU_MOBILE_ROWS;
+            rowLeft = RU_MOBILE_ROW_LEFT;
+            rowRight = RU_MOBILE_ROW_RIGHT;
+        } else if ("en".equals(targetBaseLocale)) {
+            rowChars = EN_MOBILE_ROWS;
+            rowLeft = EN_MOBILE_ROW_LEFT;
+            rowRight = EN_MOBILE_ROW_RIGHT;
+        } else {
+            return null;
+        }
+
+        // Preserve horizontal sub-region when Gboard is in one-handed / horizontally padded mode.
+        RowBand topRow = fromGeom.letterRows.get(0);
+        float originX = 0f;
+        float areaWidth = fromGeom.width;
+        float padThreshold = fromGeom.width * ONE_HANDED_PADDING_THRESHOLD_RATIO;
+        if ((topRow.minX > padThreshold || (fromGeom.width - topRow.maxX) > padThreshold)
+                && topRow.keyCount >= 2
+                && topRow.maxVisualCenterX > topRow.minVisualCenterX) {
+            float pitch = (topRow.maxVisualCenterX - topRow.minVisualCenterX) / (topRow.keyCount - 1);
+            float recoveredWidth = (pitch * topRow.keyCount) / 0.99f;
+            float centerX = (topRow.minVisualCenterX + topRow.maxVisualCenterX) * 0.5f;
+            float clampedWidth = Math.max(1f, Math.min((float) fromGeom.width, recoveredWidth));
+            float clampedOrigin = Math.max(
+                    0f,
+                    Math.min(fromGeom.width - clampedWidth, centerX - clampedWidth * 0.5f)
+            );
+            originX = clampedOrigin;
+            areaWidth = clampedWidth;
+        }
+
+        List<YandexT9ProtoModels.KeyRect> synthesizedKeys = new ArrayList<>(31);
+        int heightSum = 0;
+        for (int r = 0; r < 3; r++) {
+            RowBand band = fromGeom.letterRows.get(r);
+            addProportionalMobileRow(
+                    synthesizedKeys,
+                    rowChars[r],
+                    originX,
+                    areaWidth,
+                    rowLeft[r],
+                    rowRight[r],
+                    band.y,
+                    band.height
+            );
+            heightSum += band.height;
+        }
+        if (synthesizedKeys.isEmpty()) {
+            return null;
+        }
+        int widthSum = 0;
+        for (int i = 0; i < synthesizedKeys.size(); i++) {
+            widthSum += synthesizedKeys.get(i).width;
+        }
+        int avgKeyW = Math.max(1, Math.round((float) widthSum / synthesizedKeys.size()));
+        int avgKeyH = Math.max(1, Math.round(heightSum / 3.0f));
+        String compLayoutId = fromGeom.layoutId + "_mobile_synth_" + targetBaseLocale;
+        return new CachedLayoutGeometry(
+                compLayoutId,
+                fromGeom.width,
+                fromGeom.height,
+                avgKeyW,
+                avgKeyH,
+                computeKeysHash(synthesizedKeys),
+                synthesizedKeys
+        );
+    }
+
+    private static List<RowBand> clusterLetterRows(List<YandexT9ProtoModels.KeyRect> letterKeys) {
+        if (letterKeys == null || letterKeys.isEmpty()) {
             return Collections.emptyList();
         }
-        List<YandexT9ProtoModels.KeyRect> remapped = new ArrayList<>(sourceKeys.size());
-        for (int i = 0; i < sourceKeys.size(); i++) {
-            YandexT9ProtoModels.KeyRect k = sourceKeys.get(i);
-            if (k == null || k.charCode <= 0) {
-                continue;
+        List<YandexT9ProtoModels.KeyRect> sorted = new ArrayList<>(letterKeys);
+        Collections.sort(sorted, new Comparator<YandexT9ProtoModels.KeyRect>() {
+            @Override
+            public int compare(YandexT9ProtoModels.KeyRect a, YandexT9ProtoModels.KeyRect b) {
+                float cyA = a.y + a.height * 0.5f;
+                float cyB = b.y + b.height * 0.5f;
+                int cmp = Float.compare(cyA, cyB);
+                return cmp != 0 ? cmp : Integer.compare(a.x, b.x);
             }
-            String mapped = remapCrossLayout(
-                    new String(Character.toChars(k.charCode)),
-                    fromLang,
-                    toLang
-            );
-            if (mapped != null && !mapped.isEmpty()) {
-                int mappedCode = Character.toLowerCase(mapped.codePointAt(0));
-                remapped.add(new YandexT9ProtoModels.KeyRect(
-                        k.x,
-                        k.y,
-                        k.width,
-                        k.height,
-                        mappedCode,
-                        null
-                ));
+        });
+
+        List<RowBand> rows = new ArrayList<>(4);
+        List<YandexT9ProtoModels.KeyRect> currentRow = new ArrayList<>(12);
+        int sumH = 0;
+        float sumCy = 0f;
+        for (int i = 0; i < sorted.size(); i++) {
+            YandexT9ProtoModels.KeyRect k = sorted.get(i);
+            float cy = k.y + k.height * 0.5f;
+            if (currentRow.isEmpty()) {
+                currentRow.add(k);
+                sumH = k.height;
+                sumCy = cy;
+            } else {
+                float curAvgCy = sumCy / currentRow.size();
+                float curAvgH = (float) sumH / currentRow.size();
+                if (Math.abs(cy - curAvgCy) <= Math.max(1f, curAvgH * 0.5f)) {
+                    currentRow.add(k);
+                    sumH += k.height;
+                    sumCy += cy;
+                } else {
+                    rows.add(buildRowBand(currentRow));
+                    currentRow = new ArrayList<>(12);
+                    currentRow.add(k);
+                    sumH = k.height;
+                    sumCy = cy;
+                }
             }
         }
-        return remapped;
+        if (!currentRow.isEmpty()) {
+            rows.add(buildRowBand(currentRow));
+        }
+
+        if (rows.size() > 3) {
+            // Drop only stray noise rows (< MIN_KEYS_PER_LETTER_ROW); NEVER truncate a real
+            // 4-row alphabetic layout (e.g. Kazakh Cyrillic) into a fake 3-row grid.
+            List<RowBand> substantial = new ArrayList<>(rows.size());
+            for (int i = 0; i < rows.size(); i++) {
+                RowBand band = rows.get(i);
+                if (band.keyCount >= MIN_KEYS_PER_LETTER_ROW) {
+                    substantial.add(band);
+                }
+            }
+            if (!substantial.isEmpty()) {
+                rows = substantial;
+            }
+            Collections.sort(rows, new Comparator<RowBand>() {
+                @Override
+                public int compare(RowBand a, RowBand b) {
+                    return Float.compare(a.centerY, b.centerY);
+                }
+            });
+        }
+        return rows;
+    }
+
+    private static RowBand buildRowBand(List<YandexT9ProtoModels.KeyRect> rowKeys) {
+        List<YandexT9ProtoModels.KeyRect> sortedByX = new ArrayList<>(rowKeys);
+        Collections.sort(sortedByX, new Comparator<YandexT9ProtoModels.KeyRect>() {
+            @Override
+            public int compare(YandexT9ProtoModels.KeyRect a, YandexT9ProtoModels.KeyRect b) {
+                int cmp = Integer.compare(a.x, b.x);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(a.y, b.y);
+                return cmp != 0 ? cmp : Integer.compare(a.charCode, b.charCode);
+            }
+        });
+        int count = sortedByX.size();
+        int sumY = 0;
+        int sumH = 0;
+        float sumCy = 0f;
+        int minX = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        for (int i = 0; i < count; i++) {
+            YandexT9ProtoModels.KeyRect k = sortedByX.get(i);
+            sumY += k.y;
+            sumH += k.height;
+            sumCy += k.y + k.height * 0.5f;
+            if (k.x < minX) {
+                minX = k.x;
+            }
+            int right = k.x + k.width;
+            if (right > maxX) {
+                maxX = right;
+            }
+        }
+        float typicalKeyW = computeMedianKeyWidth(sortedByX, Math.max(1, sumH / Math.max(1, count)));
+        float minVisualCx = computeVisualCenterX(sortedByX, typicalKeyW, 0);
+        float maxVisualCx = computeVisualCenterX(sortedByX, typicalKeyW, count - 1);
+
+        int maxInteriorGap = 0;
+        int splitGapLeft = 0;
+        int splitGapRight = 0;
+        for (int i = 0; i + 1 < count; i++) {
+            YandexT9ProtoModels.KeyRect cur = sortedByX.get(i);
+            YandexT9ProtoModels.KeyRect next = sortedByX.get(i + 1);
+            int gap = next.x - (cur.x + cur.width);
+            if (gap > maxInteriorGap) {
+                maxInteriorGap = gap;
+                splitGapLeft = cur.x + cur.width;
+                splitGapRight = next.x;
+            }
+        }
+        boolean hasSplitGap = count >= MIN_KEYS_PER_LETTER_ROW
+                && maxInteriorGap > typicalKeyW * SPLIT_GAP_THRESHOLD_RATIO;
+
+        return new RowBand(
+                Math.round((float) sumY / count),
+                Math.max(1, Math.round((float) sumH / count)),
+                sumCy / count,
+                minX,
+                maxX,
+                typicalKeyW,
+                minVisualCx,
+                maxVisualCx,
+                hasSplitGap,
+                splitGapLeft,
+                splitGapRight,
+                sortedByX
+        );
+    }
+
+    private static float computeMedianKeyWidth(
+            List<YandexT9ProtoModels.KeyRect> keys,
+            int fallbackWidth
+    ) {
+        if (keys == null || keys.isEmpty()) {
+            return Math.max(1f, (float) fallbackWidth);
+        }
+        int[] widths = new int[keys.size()];
+        for (int i = 0; i < keys.size(); i++) {
+            widths[i] = keys.get(i).width;
+        }
+        Arrays.sort(widths);
+        int mid = widths.length / 2;
+        float median = (widths.length % 2 == 1)
+                ? widths[mid]
+                : (widths[mid - 1] + widths[mid]) * 0.5f;
+        return Math.max(1f, median);
+    }
+
+    private static float computeVisualCenterX(
+            List<YandexT9ProtoModels.KeyRect> sortedRowKeys,
+            float typicalRowKeyWidth,
+            int index
+    ) {
+        YandexT9ProtoModels.KeyRect key = sortedRowKeys.get(index);
+        if (sortedRowKeys.size() >= MIN_KEYS_PER_LETTER_ROW
+                && key.width > typicalRowKeyWidth * STRETCHED_OUTER_KEY_RATIO) {
+            if (index == 0) {
+                return Math.max((float) key.x, (key.x + key.width) - 0.5f * typicalRowKeyWidth);
+            }
+            if (index == sortedRowKeys.size() - 1) {
+                return Math.min((float) (key.x + key.width), key.x + 0.5f * typicalRowKeyWidth);
+            }
+        }
+        return key.x + key.width * 0.5f;
+    }
+
+    private static float computeVisualCenterX(
+            CachedLayoutGeometry geom,
+            YandexT9ProtoModels.KeyRect key
+    ) {
+        if (geom != null && key != null && hasValidThreeRowLetterGrid(geom)) {
+            for (int r = 0; r < geom.letterRows.size(); r++) {
+                RowBand band = geom.letterRows.get(r);
+                int idx = band.keys.indexOf(key);
+                if (idx >= 0) {
+                    return computeVisualCenterX(band.keys, band.typicalKeyWidth, idx);
+                }
+            }
+        }
+        return key.x + key.width * 0.5f;
+    }
+
+    private static List<YandexT9ProtoModels.TouchPoint> alignTapPoints(
+            List<YandexT9ProtoModels.TouchPoint> points,
+            String typedWord
+    ) {
+        if (points == null || points.isEmpty()
+                || typedWord == null || points.size() != typedWord.length()) {
+            return Collections.emptyList();
+        }
+        return points;
+    }
+
+    private static boolean isAllLetters(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (!Character.isLetter(text.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean allLettersPresentInGeometry(
+            String typedWord,
+            CachedLayoutGeometry geom
+    ) {
+        if (typedWord == null || typedWord.isEmpty()
+                || geom == null || geom.letterKeys.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < typedWord.length(); i++) {
+            char ch = typedWord.charAt(i);
+            if (!Character.isLetter(ch)) {
+                return false;
+            }
+            if (findLetterKeyWithFallback(geom.letterKeys, Character.toLowerCase(ch)) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String projectTouchPointsOntoGeometry(
+            String typedWord,
+            List<YandexT9ProtoModels.TouchPoint> alignedPoints,
+            CachedLayoutGeometry compGeom
+    ) {
+        if (typedWord == null || typedWord.isEmpty()
+                || alignedPoints == null || alignedPoints.size() != typedWord.length()
+                || compGeom == null || compGeom.letterKeys.isEmpty()) {
+            return null;
+        }
+        float minY = compGeom.letterTop - SPATIAL_Y_MARGIN_RATIO * compGeom.avgRowHeight;
+        float maxY = compGeom.letterBottom + SPATIAL_Y_MARGIN_RATIO * compGeom.avgRowHeight;
+        float minX = compGeom.letterLeft - SPATIAL_X_MARGIN_RATIO * compGeom.typicalKeyWidth;
+        float maxX = compGeom.letterRight + SPATIAL_X_MARGIN_RATIO * compGeom.typicalKeyWidth;
+
+        StringBuilder out = new StringBuilder(typedWord.length());
+        for (int i = 0; i < typedWord.length(); i++) {
+            char ch = typedWord.charAt(i);
+            if (!Character.isLetter(ch)) {
+                return null;
+            }
+            YandexT9ProtoModels.TouchPoint pt = alignedPoints.get(i);
+            if (pt == null || pt.y < minY || pt.y > maxY || pt.x < minX || pt.x > maxX) {
+                return null;
+            }
+            YandexT9ProtoModels.KeyRect nearest = findNearestLetterKey(compGeom, pt.x, pt.y);
+            if (nearest == null) {
+                return null;
+            }
+            int mappedCp = Character.toLowerCase(nearest.charCode);
+            out.appendCodePoint(
+                    Character.isUpperCase(ch) ? Character.toUpperCase(mappedCp) : mappedCp);
+        }
+        return out.toString();
+    }
+
+    static String projectKeyCentersOntoGeometry(
+            String typedWord,
+            CachedLayoutGeometry fromGeom,
+            CachedLayoutGeometry compGeom
+    ) {
+        if (typedWord == null || typedWord.isEmpty()
+                || fromGeom == null || fromGeom.letterKeys.isEmpty()
+                || compGeom == null || compGeom.letterKeys.isEmpty()) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder(typedWord.length());
+        for (int i = 0; i < typedWord.length(); i++) {
+            char ch = typedWord.charAt(i);
+            if (!Character.isLetter(ch)) {
+                return null;
+            }
+            YandexT9ProtoModels.KeyRect srcKey =
+                    findLetterKeyWithFallback(fromGeom.letterKeys, Character.toLowerCase(ch));
+            if (srcKey == null) {
+                return null;
+            }
+            float srcCx = computeVisualCenterX(fromGeom, srcKey);
+            float srcCy = srcKey.y + srcKey.height * 0.5f;
+            YandexT9ProtoModels.KeyRect nearest = findNearestLetterKey(compGeom, srcCx, srcCy);
+            if (nearest == null) {
+                return null;
+            }
+            int mappedCp = Character.toLowerCase(nearest.charCode);
+            out.appendCodePoint(
+                    Character.isUpperCase(ch) ? Character.toUpperCase(mappedCp) : mappedCp);
+        }
+        return out.toString();
+    }
+
+    private static YandexT9ProtoModels.KeyRect findLetterKeyWithFallback(
+            List<YandexT9ProtoModels.KeyRect> letterKeys,
+            char lower
+    ) {
+        YandexT9ProtoModels.KeyRect key = findLetterKey(letterKeys, lower);
+        if (key != null) {
+            return key;
+        }
+        if (lower == 'ё') {
+            return findLetterKey(letterKeys, 'е');
+        }
+        if (lower == 'ъ') {
+            return findLetterKey(letterKeys, 'ь');
+        }
+        return null;
+    }
+
+    private static YandexT9ProtoModels.KeyRect findLetterKey(
+            List<YandexT9ProtoModels.KeyRect> letterKeys,
+            char lower
+    ) {
+        for (int i = 0; i < letterKeys.size(); i++) {
+            YandexT9ProtoModels.KeyRect key = letterKeys.get(i);
+            if (Character.toLowerCase(key.charCode) == lower) {
+                return key;
+            }
+        }
+        return null;
+    }
+
+    private static YandexT9ProtoModels.KeyRect findNearestLetterKey(
+            CachedLayoutGeometry geom,
+            float x,
+            float y
+    ) {
+        if (hasValidThreeRowLetterGrid(geom)) {
+            RowBand matchedBand = null;
+            float minRowDist = Float.POSITIVE_INFINITY;
+            int tiedCount = 0;
+            for (int r = 0; r < 3; r++) {
+                RowBand band = geom.letterRows.get(r);
+                float dist = Math.abs(y - band.centerY);
+                if (dist < minRowDist - 1e-3f) {
+                    minRowDist = dist;
+                    matchedBand = band;
+                    tiedCount = 1;
+                } else if (Math.abs(dist - minRowDist) <= 1e-3f) {
+                    tiedCount++;
+                }
+            }
+            if (tiedCount == 1 && matchedBand != null && !matchedBand.keys.isEmpty()) {
+                return findNearestKeyInRow(matchedBand, x);
+            }
+        }
+
+        List<YandexT9ProtoModels.KeyRect> letterKeys = geom.letterKeys;
+        float normW = Math.max(1f, geom.typicalKeyWidth);
+        float normH = Math.max(1f, geom.avgRowHeight);
+        YandexT9ProtoModels.KeyRect best = null;
+        float bestEdgeCost = Float.POSITIVE_INFINITY;
+        float bestCenterCost = Float.POSITIVE_INFINITY;
+        for (int i = 0; i < letterKeys.size(); i++) {
+            YandexT9ProtoModels.KeyRect key = letterKeys.get(i);
+            float edgeDx = distanceToInterval(x, key.x, key.x + key.width) / normW;
+            float edgeDy = distanceToInterval(y, key.y, key.y + key.height) / normH;
+            float weightedEdgeDy = SPATIAL_ROW_WEIGHT * edgeDy;
+            float edgeCost = edgeDx * edgeDx + weightedEdgeDy * weightedEdgeDy;
+
+            float cx = computeVisualCenterX(geom, key);
+            float cy = key.y + key.height * 0.5f;
+            float centerDx = (x - cx) / normW;
+            float centerDy = (y - cy) / normH;
+            float weightedCenterDy = SPATIAL_ROW_WEIGHT * centerDy;
+            float centerCost = centerDx * centerDx + weightedCenterDy * weightedCenterDy;
+
+            if (best == null
+                    || edgeCost < bestEdgeCost - 1e-6f
+                    || (Math.abs(edgeCost - bestEdgeCost) <= 1e-6f
+                            && (centerCost < bestCenterCost - 1e-6f
+                                    || (Math.abs(centerCost - bestCenterCost) <= 1e-6f
+                                            && key.x > best.x)))) {
+                bestEdgeCost = edgeCost;
+                bestCenterCost = centerCost;
+                best = key;
+            }
+        }
+        return best;
+    }
+
+    private static YandexT9ProtoModels.KeyRect findNearestKeyInRow(RowBand band, float x) {
+        List<YandexT9ProtoModels.KeyRect> keys = band.keys;
+        float normW = Math.max(1f, band.typicalKeyWidth);
+        YandexT9ProtoModels.KeyRect best = null;
+        float bestEdgeDx = Float.POSITIVE_INFINITY;
+        float bestCenterDx = Float.POSITIVE_INFINITY;
+        for (int i = 0; i < keys.size(); i++) {
+            YandexT9ProtoModels.KeyRect key = keys.get(i);
+            float edgeDx = distanceToInterval(x, key.x, key.x + key.width) / normW;
+            float cx = computeVisualCenterX(keys, band.typicalKeyWidth, i);
+            float centerDx = Math.abs(x - cx) / normW;
+
+            if (best == null
+                    || edgeDx < bestEdgeDx - 1e-6f
+                    || (Math.abs(edgeDx - bestEdgeDx) <= 1e-6f
+                            && (centerDx < bestCenterDx - 1e-6f
+                                    || (Math.abs(centerDx - bestCenterDx) <= 1e-6f
+                                            && key.x > best.x)))) {
+                bestEdgeDx = edgeDx;
+                bestCenterDx = centerDx;
+                best = key;
+            }
+        }
+        return best;
+    }
+
+    private static float distanceToInterval(float value, float min, float max) {
+        if (value < min) {
+            return min - value;
+        }
+        if (value > max) {
+            return value - max;
+        }
+        return 0f;
     }
 
     private static String companionProximityCacheKey(String fromLang, String toLang) {
@@ -1413,10 +2279,26 @@ public final class YandexT9Engine {
 
             List<YandexT9ProtoModels.KeyRect> ruKeys = buildSyntheticRussianKeys();
             List<YandexT9ProtoModels.KeyRect> enKeys = buildSyntheticEnglishKeys();
+            CachedLayoutGeometry ruGeom = new CachedLayoutGeometry(
+                    "selftest_ru_1080x720",
+                    SELFTEST_WIDTH,
+                    SELFTEST_HEIGHT,
+                    SELFTEST_RU_KEY_WIDTH,
+                    SELFTEST_KEY_HEIGHT,
+                    computeKeysHash(ruKeys),
+                    ruKeys
+            );
+            CachedLayoutGeometry enGeom = new CachedLayoutGeometry(
+                    "selftest_en_1080x720",
+                    SELFTEST_WIDTH,
+                    SELFTEST_HEIGHT,
+                    SELFTEST_EN_KEY_WIDTH,
+                    SELFTEST_KEY_HEIGHT,
+                    computeKeysHash(enKeys),
+                    enKeys
+            );
             long ruProx = 0L;
             long enProx = 0L;
-            long ruToEnProx = 0L;
-            long enToRuProx = 0L;
             try {
                 boolean ruReady = hasRu && ensureLoadedForLocale("ru");
                 boolean enReady = hasEn && ensureLoadedForLocale("en");
@@ -1425,98 +2307,109 @@ public final class YandexT9Engine {
                         .append('\n');
 
                 if (ruReady) {
-                    ruProx = createTemporaryProximity("ru", "selftest_ru_1080x720", 90, ruKeys);
+                    ruProx = createTemporaryProximity(
+                            "ru", "selftest_ru_1080x720", SELFTEST_RU_KEY_WIDTH, ruKeys);
                     report.append("Proximity(ru): handle=").append(ruProx)
                             .append(" keys=").append(ruKeys.size()).append('\n');
                 }
                 if (enReady) {
-                    enProx = createTemporaryProximity("en", "selftest_en_1080x720", 108, enKeys);
+                    enProx = createTemporaryProximity(
+                            "en", "selftest_en_1080x720", SELFTEST_EN_KEY_WIDTH, enKeys);
                     report.append("Proximity(en): handle=").append(enProx)
                             .append(" keys=").append(enKeys.size()).append('\n');
                 }
-                if (ruReady && enReady) {
-                    ruToEnProx = createTemporaryProximity(
-                            "en", "selftest_ru_to_en_1080x720", 90,
-                            remapKeyRects(ruKeys, "ru", "en"));
-                    enToRuProx = createTemporaryProximity(
-                            "ru", "selftest_en_to_ru_1080x720", 108,
-                            remapKeyRects(enKeys, "en", "ru"));
-                }
+                boolean ruCaseReady = hasRu && ruReady && ruProx != 0L;
+                boolean enCaseReady = hasEn && enReady && enProx != 0L;
+                boolean crossCaseReady = ruCaseReady && enCaseReady;
+                String ruSkipReason = !hasRu
+                        ? "ru not downloaded"
+                        : (!ruReady ? "ru dict open failed" : "temp proximity failed");
+                String enSkipReason = !hasEn
+                        ? "en not downloaded"
+                        : (!enReady ? "en dict open failed" : "temp proximity failed");
+                String crossSkipReason = (!hasRu || !hasEn)
+                        ? "requires ru+en"
+                        : ((!ruReady || !enReady) ? "dict open failed" : "temp proximity failed");
+                CompanionResolution ruToEnComp = crossCaseReady
+                        ? new CompanionResolution(enGeom, enProx, false)
+                        : null;
+                CompanionResolution enToRuComp = crossCaseReady
+                        ? new CompanionResolution(ruGeom, ruProx, false)
+                        : null;
 
                 runSelfTestCase(
                         report,
                         "1. RU typo (привкт)",
-                        hasRu && ruReady,
-                        hasRu ? "ru dict open failed" : "ru not downloaded",
+                        ruCaseReady,
+                        ruSkipReason,
                         "ru",
                         ruProx,
-                        ruToEnProx,
+                        ruGeom,
+                        ruToEnComp,
                         "привкт",
                         buildTapPoints(ruKeys, "привкт"),
                         false
                 );
                 runSelfTestCase(
                         report,
-                        "2. RU->EN cross-layout (руддщ)",
-                        hasRu && hasEn && ruReady && enReady,
-                        (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
+                        "2. RU->EN cross-layout (оужжз)",
+                        crossCaseReady,
+                        crossSkipReason,
                         "ru",
                         ruProx,
-                        ruToEnProx,
-                        "руддщ",
-                        buildTapPoints(ruKeys, "руддщ"),
+                        ruGeom,
+                        ruToEnComp,
+                        "оужжз",
+                        buildTapPoints(ruKeys, "оужжз"),
                         false
                 );
                 runSelfTestCase(
                         report,
                         "3. EN typo (helo)",
-                        hasEn && enReady,
-                        hasEn ? "en dict open failed" : "en not downloaded",
+                        enCaseReady,
+                        enSkipReason,
                         "en",
                         enProx,
-                        enToRuProx,
+                        enGeom,
+                        enToRuComp,
                         "helo",
                         buildTapPoints(enKeys, "helo"),
                         false
                 );
                 runSelfTestCase(
                         report,
-                        "4. EN->RU cross-layout (ghbdtn)",
-                        hasRu && hasEn && ruReady && enReady,
-                        (!hasRu || !hasEn) ? "requires ru+en" : "dict open failed",
+                        "4. EN->RU cross-layout (fgvstb)",
+                        crossCaseReady,
+                        crossSkipReason,
                         "en",
                         enProx,
-                        enToRuProx,
-                        "ghbdtn",
-                        buildTapPoints(enKeys, "ghbdtn"),
+                        enGeom,
+                        enToRuComp,
+                        "fgvstb",
+                        buildTapPoints(enKeys, "fgvstb"),
                         false
                 );
                 runSelfTestCase(
                         report,
                         "5. RU swipe (привет)",
-                        hasRu && ruReady,
-                        hasRu ? "ru dict open failed" : "ru not downloaded",
+                        ruCaseReady,
+                        ruSkipReason,
                         "ru",
                         ruProx,
-                        0L,
+                        ruGeom,
+                        null,
                         "",
                         buildSwipePoints(ruKeys, "привет"),
                         true
                 );
             } finally {
-                if (ruProx != 0L || enProx != 0L || ruToEnProx != 0L || enToRuProx != 0L) {
+                if (ruProx != 0L || enProx != 0L) {
                     synchronized (lock) {
                         if (ruProx != 0L) {
                             releaseProximityHandleQuietly(ruProx);
                         }
                         if (enProx != 0L) {
                             releaseProximityHandleQuietly(enProx);
-                        }
-                        if (ruToEnProx != 0L) {
-                            releaseProximityHandleQuietly(ruToEnProx);
-                        }
-                        if (enToRuProx != 0L) {
-                            releaseProximityHandleQuietly(enToRuProx);
                         }
                     }
                 }
@@ -1610,7 +2503,7 @@ public final class YandexT9Engine {
                     }
                 }
                 proximityCache.clear();
-                for (CachedProximity cached : companionProximityCache.values()) {
+                for (CachedCompanionLayout cached : companionProximityCache.values()) {
                     if (cached != null && cached.handle != 0L) {
                         releaseProximityHandleQuietly(cached.handle);
                     }
@@ -1967,7 +2860,8 @@ public final class YandexT9Engine {
             String skipReason,
             String locale,
             long proximityHandle,
-            long companionProximityHandle,
+            CachedLayoutGeometry activeGeometryOverride,
+            CompanionResolution companionOverride,
             String typedInput,
             List<YandexT9ProtoModels.TouchPoint> points,
             boolean isSwipe
@@ -1988,7 +2882,8 @@ public final class YandexT9Engine {
                 res = querySuggestionsWithProximityLocked(
                         locale,
                         proximityHandle,
-                        companionProximityHandle,
+                        activeGeometryOverride,
+                        companionOverride,
                         typedInput,
                         points,
                         Collections.<String>emptyList(),
@@ -2025,40 +2920,72 @@ public final class YandexT9Engine {
     }
 
     static List<YandexT9ProtoModels.KeyRect> buildSyntheticRussianKeys() {
-        List<YandexT9ProtoModels.KeyRect> keys = new ArrayList<>(32);
-        addSyntheticRow(keys, "йцукенгшщзхъ", 0, 60, 90, SELFTEST_KEY_HEIGHT);
-        addSyntheticRow(keys, "фывапролджэ", 45, 220, 90, SELFTEST_KEY_HEIGHT);
-        addSyntheticRow(keys, "ячсмитьбю", 135, 380, 90, SELFTEST_KEY_HEIGHT);
+        List<YandexT9ProtoModels.KeyRect> keys = new ArrayList<>(31);
+        int[] rowYs = {60, 220, 380};
+        for (int r = 0; r < 3; r++) {
+            addProportionalMobileRow(
+                    keys,
+                    RU_MOBILE_ROWS[r],
+                    0f,
+                    SELFTEST_WIDTH,
+                    RU_MOBILE_ROW_LEFT[r],
+                    RU_MOBILE_ROW_RIGHT[r],
+                    rowYs[r],
+                    SELFTEST_KEY_HEIGHT
+            );
+        }
         return keys;
     }
 
     static List<YandexT9ProtoModels.KeyRect> buildSyntheticEnglishKeys() {
         List<YandexT9ProtoModels.KeyRect> keys = new ArrayList<>(26);
-        addSyntheticRow(keys, "qwertyuiop", 0, 60, 108, SELFTEST_KEY_HEIGHT);
-        addSyntheticRow(keys, "asdfghjkl", 54, 220, 108, SELFTEST_KEY_HEIGHT);
-        addSyntheticRow(keys, "zxcvbnm", 162, 380, 108, SELFTEST_KEY_HEIGHT);
+        int[] rowYs = {60, 220, 380};
+        for (int r = 0; r < 3; r++) {
+            addProportionalMobileRow(
+                    keys,
+                    EN_MOBILE_ROWS[r],
+                    0f,
+                    SELFTEST_WIDTH,
+                    EN_MOBILE_ROW_LEFT[r],
+                    EN_MOBILE_ROW_RIGHT[r],
+                    rowYs[r],
+                    SELFTEST_KEY_HEIGHT
+            );
+        }
         return keys;
     }
 
-    private static void addSyntheticRow(
+    private static void addProportionalMobileRow(
             List<YandexT9ProtoModels.KeyRect> out,
             String rowChars,
-            int startX,
-            int y,
-            int keyWidth,
-            int keyHeight
+            float originX,
+            float areaWidth,
+            float leftFrac,
+            float rightFrac,
+            int rowY,
+            int rowHeight
     ) {
-        for (int i = 0; i < rowChars.length(); i++) {
+        int count = rowChars.length();
+        if (count <= 0 || areaWidth <= 0f || rowHeight <= 0) {
+            return;
+        }
+        float leftPx = originX + leftFrac * areaWidth;
+        float spanPx = (rightFrac - leftFrac) * areaWidth;
+        float pitchPx = spanPx / count;
+        int keyW = Math.max(1, Math.round(pitchPx * MOBILE_KEY_WIDTH_FILL_RATIO));
+        for (int i = 0; i < count; i++) {
             char ch = rowChars.charAt(i);
-            int[] moreKeys = (ch == 'е') ? new int[]{'ё'} : null;
-            out.add(new YandexT9ProtoModels.KeyRect(
-                    startX + (i * keyWidth),
-                    y,
-                    keyWidth,
-                    keyHeight,
-                    ch,
-                    moreKeys
-            ));
+            float cx = leftPx + (i + 0.5f) * pitchPx;
+            int x = Math.round(cx - keyW * 0.5f);
+            int[] moreKeys;
+            if (ch == 'е') {
+                moreKeys = new int[]{'ё'};
+            } else if (ch == 'ь') {
+                moreKeys = new int[]{'ъ'};
+            } else {
+                moreKeys = null;
+            }
+            out.add(new YandexT9ProtoModels.KeyRect(x, rowY, keyW, rowHeight, ch, moreKeys));
         }
     }
 
