@@ -173,6 +173,8 @@ class RepoMetadataAndWorkflowTest(unittest.TestCase):
             "upstream_tag:",
             "force_rebuild:",
             "MORPHE_PACKAGES_TOKEN",
+            "actions/cache@v4",
+            "~/.m2/repository",
             "softprops/action-gh-release",
             "[skip ci]",
             "scripts/build_with_upstream.sh",
@@ -195,6 +197,158 @@ class RepoMetadataAndWorkflowTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_build_with_upstream_robolectric_mirror_fallback(self) -> None:
+        helper = ApplyOverlaySyntheticTest()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # Case 1: MavenArtifactFetcher failure triggers mirror retry with init script.
+            upstream_retry = tmp_path / "upstream_retry"
+            out_retry = tmp_path / "dist_retry"
+            helper._create_mock_upstream(upstream_retry)
+            calls_log = tmp_path / "retry_calls.log"
+            init_dump = tmp_path / "captured_init.gradle"
+            gradlew_retry = upstream_retry / "gradlew"
+            gradlew_retry.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'echo "$*" >> "{calls_log}"\n'
+                'if [[ "${1:-}" != "--init-script" ]]; then\n'
+                '    echo "EditorActionSessionTest > test FAILED"\n'
+                '    echo "    java.lang.AssertionError at MavenArtifactFetcher.java:129"\n'
+                "    exit 1\n"
+                "fi\n"
+                f'cp "$2" "{init_dump}"\n'
+                "mkdir -p patches/build/libs\n"
+                'printf "mpp" > patches/build/libs/patches-5.1.1.1.mpp\n'
+                'printf \'{"patches":[]}\\n\' > patches-list.json\n',
+                encoding="utf-8",
+            )
+            gradlew_retry.chmod(0o755)
+
+            proc_retry = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "build_with_upstream.sh"),
+                    "--upstream-dir",
+                    str(upstream_retry),
+                    "--repo-slug",
+                    "example/BetterGBoard",
+                    "--version-override",
+                    "5.1.1.1",
+                    "--release-tag",
+                    "v5.1.1.1",
+                    "--output-dir",
+                    str(out_retry),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_retry.returncode, 0, proc_retry.stderr + proc_retry.stdout)
+            calls = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertEqual(calls[0], "test :patches:buildAndroid generatePatchesList")
+            self.assertTrue(calls[1].startswith("--init-script "), calls[1])
+            self.assertTrue(
+                calls[1].endswith(" test :patches:buildAndroid generatePatchesList"),
+                calls[1],
+            )
+            init_text = init_dump.read_text(encoding="utf-8")
+            self.assertIn("org.gradle.api.tasks.testing.Test", init_text)
+            self.assertIn(
+                'systemProperty("robolectric.dependency.repo.url", '
+                '"https://maven-central.storage-download.googleapis.com/maven2/")',
+                init_text,
+            )
+            self.assertTrue((out_retry / "patches-5.1.1.1.mpp").is_file())
+            self.assertTrue((out_retry / "patches-list.json").is_file())
+            self.assertFalse(Path(calls[1].split()[1]).parent.exists())
+
+            # Case 2: Non-Robolectric failure exits immediately without retrying.
+            upstream_fail = tmp_path / "upstream_fail"
+            out_fail = tmp_path / "dist_fail"
+            helper._create_mock_upstream(upstream_fail)
+            fail_calls_log = tmp_path / "fail_calls.log"
+            gradlew_fail = upstream_fail / "gradlew"
+            gradlew_fail.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'echo "$*" >> "{fail_calls_log}"\n'
+                'echo "RealUnitTest > broken FAILED"\n'
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            gradlew_fail.chmod(0o755)
+
+            proc_fail = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "build_with_upstream.sh"),
+                    "--upstream-dir",
+                    str(upstream_fail),
+                    "--repo-slug",
+                    "example/BetterGBoard",
+                    "--version-override",
+                    "5.1.1.1",
+                    "--release-tag",
+                    "v5.1.1.1",
+                    "--output-dir",
+                    str(out_fail),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fail.returncode, 2, proc_fail.stderr + proc_fail.stdout)
+            self.assertEqual(len(fail_calls_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Case 3: Retry failure propagates non-zero exit status after exactly 2 attempts.
+            upstream_retry_fail = tmp_path / "upstream_retry_fail"
+            out_retry_fail = tmp_path / "dist_retry_fail"
+            helper._create_mock_upstream(upstream_retry_fail)
+            retry_fail_calls_log = tmp_path / "retry_fail_calls.log"
+            gradlew_retry_fail = upstream_retry_fail / "gradlew"
+            gradlew_retry_fail.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'echo "$*" >> "{retry_fail_calls_log}"\n'
+                'if [[ "${1:-}" != "--init-script" ]]; then\n'
+                '    echo "    java.lang.AssertionError at MavenDependencyResolver.java:99"\n'
+                "    exit 1\n"
+                "fi\n"
+                'echo "Mirror also failed"\n'
+                "exit 3\n",
+                encoding="utf-8",
+            )
+            gradlew_retry_fail.chmod(0o755)
+
+            proc_retry_fail = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "build_with_upstream.sh"),
+                    "--upstream-dir",
+                    str(upstream_retry_fail),
+                    "--repo-slug",
+                    "example/BetterGBoard",
+                    "--version-override",
+                    "5.1.1.1",
+                    "--release-tag",
+                    "v5.1.1.1",
+                    "--output-dir",
+                    str(out_retry_fail),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_retry_fail.returncode, 3, proc_retry_fail.stderr + proc_retry_fail.stdout
+            )
+            self.assertEqual(
+                len(retry_fail_calls_log.read_text(encoding="utf-8").splitlines()), 2
+            )
 
 
 class ApplyOverlaySyntheticTest(unittest.TestCase):

@@ -126,10 +126,42 @@ if [[ "${SKIP_GRADLE}" -eq 1 ]]; then
 fi
 
 chmod +x "${UPSTREAM_DIR}/gradlew"
-(
-    cd "${UPSTREAM_DIR}"
-    ./gradlew test :patches:buildAndroid generatePatchesList
-)
+GRADLE_TMP_DIR="$(cd "$(mktemp -d)" && pwd)"
+trap 'rm -rf "${GRADLE_TMP_DIR}"' EXIT
+GRADLE_LOG="${GRADLE_TMP_DIR}/gradle.log"
+
+run_gradle_with_log() {
+    local init_script="${1:-}"
+    (
+        cd "${UPSTREAM_DIR}" || exit $?
+        if [[ -n "${init_script}" ]]; then
+            ./gradlew --init-script "${init_script}" test :patches:buildAndroid generatePatchesList
+        else
+            ./gradlew test :patches:buildAndroid generatePatchesList
+        fi
+    ) 2>&1 | tee "${GRADLE_LOG}"
+}
+
+gradle_status=0
+run_gradle_with_log || gradle_status=$?
+if [[ "${gradle_status}" -ne 0 ]]; then
+    if grep -Eq 'MavenArtifactFetcher|MavenDependencyResolver' "${GRADLE_LOG}"; then
+        ROBOLECTRIC_MIRROR_URL="https://maven-central.storage-download.googleapis.com/maven2/"
+        ROBOLECTRIC_INIT_SCRIPT="${GRADLE_TMP_DIR}/robolectric-mirror.init.gradle"
+        cat > "${ROBOLECTRIC_INIT_SCRIPT}" <<GRADLE
+allprojects {
+    tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+        systemProperty("robolectric.dependency.repo.url", "${ROBOLECTRIC_MIRROR_URL}")
+        systemProperty("robolectric.dependency.repo.id", "google-maven-central")
+    }
+}
+GRADLE
+        echo "Robolectric dependency fetch failed against default Maven Central; retrying with ${ROBOLECTRIC_MIRROR_URL}..." >&2
+        run_gradle_with_log "${ROBOLECTRIC_INIT_SCRIPT}"
+    else
+        exit "${gradle_status}"
+    fi
+fi
 
 cp "${UPSTREAM_DIR}/patches-bundle.json" "${OUTPUT_DIR}/patches-bundle.json"
 cp "${UPSTREAM_DIR}/patches-list.json" "${OUTPUT_DIR}/patches-list.json"
