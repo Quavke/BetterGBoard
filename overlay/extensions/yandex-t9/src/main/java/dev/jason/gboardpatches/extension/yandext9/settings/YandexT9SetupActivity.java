@@ -88,6 +88,7 @@ public final class YandexT9SetupActivity extends Activity {
     private Switch swipeSwitch;
     private Switch multiAutoccSwitch;
     private Switch neuroSwitch;
+    private Button clearPersonalDictButton;
     private Button deleteNeuroButton;
 
     private EditText searchInput;
@@ -275,6 +276,15 @@ public final class YandexT9SetupActivity extends Activity {
                 "Нейрокорректор пунктуации (GGUF ~94 МБ)",
                 "Локальная модель расстановки запятых и пробелов (предлагает чип ✨)",
                 this::onNeuroSwitchToggled);
+
+        clearPersonalDictButton = createStyledButton(
+                "Очистить личный словарь (забыть выученные слова)",
+                palette.secondaryBtnBg, palette.accentText);
+        LinearLayout.LayoutParams clearDictParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearDictParams.topMargin = dp(10);
+        clearPersonalDictButton.setOnClickListener(v -> confirmClearPersonalDictionaries());
+        card.addView(clearPersonalDictButton, clearDictParams);
 
         deleteNeuroButton = createStyledButton(
                 "Удалить модель нейрокорректора (~94 МБ)",
@@ -523,6 +533,21 @@ public final class YandexT9SetupActivity extends Activity {
                             assetManager.deleteNeurocorrect();
                         },
                         "Модель нейрокорректора удалена"))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void confirmClearPersonalDictionaries() {
+        if (busy) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Очистить личный словарь?")
+                .setMessage("Все выученные ранее слова и опечатки будут удалены. Основные словари языков останутся на месте.")
+                .setPositiveButton("Очистить", (dialog, which) -> runAsyncTask(
+                        "Очистка личного словаря...",
+                        listener -> YandexT9Engine.getInstance(this).clearPersonalDictionaries(),
+                        "Личный словарь очищен"))
                 .setNegativeButton("Отмена", null)
                 .show();
     }
@@ -828,6 +853,10 @@ public final class YandexT9SetupActivity extends Activity {
         if (quickStartButton != null) {
             quickStartButton.setEnabled(enabled);
             quickStartButton.setAlpha(enabled ? 1f : 0.55f);
+        }
+        if (clearPersonalDictButton != null) {
+            clearPersonalDictButton.setEnabled(enabled);
+            clearPersonalDictButton.setAlpha(enabled ? 1f : 0.55f);
         }
         if (deleteNeuroButton != null) {
             deleteNeuroButton.setEnabled(enabled);

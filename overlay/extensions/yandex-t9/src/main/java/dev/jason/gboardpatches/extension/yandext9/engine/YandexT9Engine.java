@@ -436,6 +436,7 @@ public final class YandexT9Engine {
 
     private boolean nativeLoaded;
     private volatile boolean nativeLoadedFast;
+    private volatile long personalDictClearEpoch;
     private String lastNativeLoadError = "";
     private boolean multiAutoccInitialized;
     private final Map<String, OpenedDictionary> openedDictionaries = new LinkedHashMap<>();
@@ -2422,6 +2423,125 @@ public final class YandexT9Engine {
         return report.toString();
     }
 
+    /**
+     * Checks whether {@code word} is a known dictionary word in {@code locale} using the cached
+     * duplicate-last-character membership probe (for length &gt;= 3) or confirmed short-word
+     * metadata (for length 1..2). Must be called off the Main UI thread.
+     */
+    public boolean isKnownDictionaryWord(String locale, String word) {
+        try {
+            if (word == null) {
+                return false;
+            }
+            String trimmed = word.trim();
+            if (trimmed.isEmpty() || trimmed.length() > MAX_FUZZY_QUERY_LENGTH
+                    || !isAllWordLettersOrJoiners(trimmed)) {
+                return false;
+            }
+            String lang = normalizeLocale(locale);
+            if (lang == null || !isLocaleReadyFast(lang)) {
+                return false;
+            }
+            synchronized (lock) {
+                OpenedDictionary dict = openedDictionaries.get(lang);
+                if (dict == null || dict.handle == 0L) {
+                    return false;
+                }
+                CachedProximity proximity = proximityCache.get(lang);
+                long proximityHandle = proximity != null ? proximity.handle : 0L;
+                String lower = trimmed.toLowerCase(Locale.ROOT);
+                if (lower.length() < 3) {
+                    String cacheKey = lang + '\0' + lower;
+                    Boolean cached = duplicateCharProbeCache.get(cacheKey);
+                    if (cached != null) {
+                        return cached.booleanValue();
+                    }
+                    YandexT9ProtoModels.SuggestionsResult res = querySingleDictionaryLocked(
+                            dict,
+                            lang,
+                            proximityHandle,
+                            lower,
+                            Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                            buildPrevWordsInfo(Collections.<String>emptyList(), false),
+                            YandexT9ProtoModels.buildOptionsArray(
+                                    false, YandexT9ProtoModels.CAP_MODE_LOWER, false),
+                            "",
+                            ""
+                    );
+                    boolean confirmed = containsConfirmedShortWord(res.suggestions, lower);
+                    duplicateCharProbeCache.put(cacheKey, Boolean.valueOf(confirmed));
+                    return confirmed;
+                }
+                return confirmWordViaDuplicateCharProbeLocked(
+                        dict,
+                        lang,
+                        proximityHandle,
+                        lower,
+                        lower,
+                        Collections.<YandexT9ProtoModels.TouchPoint>emptyList(),
+                        buildPrevWordsInfo(Collections.<String>emptyList(), false),
+                        YandexT9ProtoModels.CAP_MODE_LOWER,
+                        "",
+                        ""
+                );
+            }
+        } catch (Throwable t) {
+            safeLogWarn("isKnownDictionaryWord failed for " + locale + ": " + t.getMessage());
+            YandexT9Diagnostics.recordError("isKnownDictionaryWord:" + locale, t);
+            return false;
+        }
+    }
+
+    private static boolean containsConfirmedShortWord(
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String lower
+    ) {
+        if (suggestions == null || suggestions.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < suggestions.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = suggestions.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            if (item.text.toLowerCase(Locale.ROOT).equals(lower)
+                    && (!item.additionalForms.isEmpty()
+                            || item.typeFlags != 0
+                            || !item.tag.isEmpty())) {
+                return true;
+            }
+            for (int f = 0; f < item.additionalForms.size(); f++) {
+                String form = item.additionalForms.get(f);
+                if (form != null && form.toLowerCase(Locale.ROOT).equals(lower)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAllWordLettersOrJoiners(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        boolean sawLetter = false;
+        int len = text.length();
+        for (int i = 0; i < len; ) {
+            int cp = text.codePointAt(i);
+            int step = Character.charCount(cp);
+            if (Character.isLetter(cp)) {
+                sawLetter = true;
+            } else if ((cp == '-' || cp == '\'' || cp == '\u2019')
+                    && i > 0 && (i + step) < len) {
+                // Interior hyphen or apostrophe only.
+            } else {
+                return false;
+            }
+            i += step;
+        }
+        return sawLetter;
+    }
+
     public void recordAcceptedWord(
             String locale,
             String typedWord,
@@ -2430,37 +2550,91 @@ public final class YandexT9Engine {
             boolean isSwipe
     ) {
         try {
-            if (acceptedWord == null || acceptedWord.trim().isEmpty()) {
+            if (acceptedWord == null) {
+                return;
+            }
+            String trimmedAccepted = acceptedWord.trim();
+            if (trimmedAccepted.isEmpty()) {
                 return;
             }
             String lang = normalizeLocale(locale);
             if (lang == null) {
                 return;
             }
+            // Never write a whitespace-containing multi-word phrase (e.g. "баг рунета") as a
+            // single personal-dictionary unigram; record individual tokens sequentially instead.
+            String[] tokens = trimmedAccepted.split("\\s+");
             synchronized (lock) {
                 OpenedDictionary dict = openedDictionaries.get(lang);
                 if (dict == null || dict.handle == 0L) {
                     return;
                 }
-                List<YandexT9ProtoModels.WordInfo> prevList = null;
-                if (prevWord != null && !prevWord.trim().isEmpty()) {
-                    prevList = Collections.singletonList(
-                            new YandexT9ProtoModels.WordInfo(prevWord.trim(), false));
+                String currentPrev = prevWord != null ? prevWord.trim() : "";
+                for (int i = 0; i < tokens.length; i++) {
+                    String token = tokens[i];
+                    if (token == null || token.isEmpty()
+                            || token.length() > MAX_FUZZY_QUERY_LENGTH
+                            || !isAllWordLettersOrJoiners(token)) {
+                        currentPrev = "";
+                        continue;
+                    }
+                    List<YandexT9ProtoModels.WordInfo> prevList = null;
+                    if (!currentPrev.isEmpty()) {
+                        prevList = Collections.singletonList(
+                                new YandexT9ProtoModels.WordInfo(currentPrev, false));
+                    }
+                    byte[] patchBytes = YandexT9ProtoModels.encodeDictionaryPatch(
+                            dict.handle,
+                            prevList,
+                            token,
+                            1
+                    );
+                    nativeOps.addPersonalNGramCount(patchBytes);
+                    dict.dirty = true;
+                    duplicateCharProbeCache.remove(
+                            lang + '\0' + token.toLowerCase(Locale.ROOT));
+                    currentPrev = token;
                 }
-                byte[] patchBytes = YandexT9ProtoModels.encodeDictionaryPatch(
-                        dict.handle,
-                        prevList,
-                        acceptedWord.trim(),
-                        1
-                );
-                nativeOps.addPersonalNGramCount(patchBytes);
-                dict.dirty = true;
-                duplicateCharProbeCache.remove(
-                        lang + '\0' + acceptedWord.trim().toLowerCase(Locale.ROOT));
             }
         } catch (Throwable t) {
             safeLogWarn("recordAcceptedWord failed for " + locale + ": " + t.getMessage());
             YandexT9Diagnostics.recordError("recordAcceptedWord:" + locale, t);
+        }
+    }
+
+    /**
+     * Monotonic counter incremented each time {@link #clearPersonalDictionaries()} runs so
+     * controllers can flush in-memory OOV counters in sync with wiped personal dictionaries.
+     */
+    public long getPersonalDictClearEpoch() {
+        return personalDictClearEpoch;
+    }
+
+    /**
+     * Closes open dictionaries without flushing dirty personal state, wipes persisted personal
+     * dictionary files, clears cached membership probes, and reopens previously active locales
+     * cleanly (preserving live split-screen keyboard sessions).
+     */
+    public boolean clearPersonalDictionaries() {
+        try {
+            synchronized (lock) {
+                List<String> openLangs = new ArrayList<>(openedDictionaries.keySet());
+                for (int i = 0; i < openLangs.size(); i++) {
+                    closeDictionaryLocked(openLangs.get(i));
+                }
+                duplicateCharProbeCache.clear();
+                boolean wiped = assetManager != null
+                        && assetManager.deleteAllPersonalDictionaries();
+                personalDictClearEpoch++;
+                for (int i = 0; i < openLangs.size(); i++) {
+                    openDictionaryIfNeededLocked(openLangs.get(i));
+                }
+                return wiped;
+            }
+        } catch (Throwable t) {
+            safeLogWarn("clearPersonalDictionaries failed: " + t.getMessage());
+            YandexT9Diagnostics.recordError("clearPersonalDictionaries", t);
+            return false;
         }
     }
 

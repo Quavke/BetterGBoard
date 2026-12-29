@@ -487,11 +487,24 @@ public final class GboardNativeCandidateBridge {
             List<YandexT9ProtoModels.SuggestionItem> suggestions,
             String verbatimTyped,
             boolean willAutocorrect) {
+        bindCandidatesAndReportBound(inputView, suggestions, verbatimTyped, willAutocorrect);
+    }
+
+    /**
+     * Binds Yandex T9 predictions into Gboard's native candidate cards and returns {@code true}
+     * iff at least one visible native candidate slot is currently bound (as opposed to Gboard's
+     * header currently showing toolbar icons with zero candidate slots).
+     */
+    public static boolean bindCandidatesAndReportBound(
+            View inputView,
+            List<YandexT9ProtoModels.SuggestionItem> suggestions,
+            String verbatimTyped,
+            boolean willAutocorrect) {
         try {
             List<DistinctSuggestion> checkDistinct = collectDistinctSuggestions(suggestions);
             if (checkDistinct.isEmpty()) {
                 clear();
-                return;
+                return false;
             }
 
             // Ensure any previous transparent banner's alpha suppression is restored before showing
@@ -524,14 +537,16 @@ public final class GboardNativeCandidateBridge {
                 slotsContainerRef.clear();
                 activeDiscoveryTier = "none:no-header";
                 recordDiagnosticsIfChanged(0, activeDiscoveryTier, "");
-                return;
+                return false;
             }
 
             attachPreDrawListener(headerHolder);
             boolean forceRediscover = activeSlots.size() < 3 || !areCachedSlotsValid(headerHolder);
             applyToHeader(headerHolder, forceRediscover, true);
+            return active && !activeSlots.isEmpty();
         } catch (Throwable t) {
             logAndRecordError("bindCandidates", t);
+            return false;
         }
     }
 

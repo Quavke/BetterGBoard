@@ -3015,6 +3015,510 @@ public final class YandexT9InputStateMachineTest {
         assertEquals(Math.round(relY), engine.lastQueryPoints.get(1).y);
     }
 
+    @Test
+    public void testLiveSwipeCandidatePreviewsThrottleCoalesceCancelAndSeamlessHandoff() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        editor.commitText("всем ", 1);
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, LONG_PRESS_MS, TOUCH_SLOP_PX,
+                manual, YandexT9InputController.FAST_SPACE_WAIT_MS);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo kR = findKeyByText(ruLayout, "р");
+        GboardKeyLayoutInspector.KeyInfo kI = findKeyByText(ruLayout, "и");
+        GboardKeyLayoutInspector.KeyInfo kT = findKeyByText(ruLayout, "т");
+        assertNotNull(kP);
+        assertNotNull(kR);
+        assertNotNull(kI);
+        assertNotNull(kT);
+
+        // 1. Enter swipe on ACTION_MOVE -> immediate live swipe preview queued and displayed.
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("при", 1, "main", null),
+                        new YandexT9ProtoModels.SuggestionItem("про", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 1000L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kR.centerX(), kR.centerY(), 1040L));
+        manual.runAll();
+        assertEquals(1, ui.swipePreviewCount);
+        assertEquals("при", ui.lastSwipePreviewSuggestions.get(0).text);
+        assertEquals(1, editor.textBeforeCursorCalls);
+        assertFalse(ui.barHidden);
+
+        // 2. Tiny jitter within 45ms on same key -> throttled (no redundant engine query).
+        int queriesAfterFirstPreview = engine.queryCount;
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kR.centerX() + 4f, kR.centerY(), 1055L));
+        manual.runAll();
+        assertEquals("Fast jitter on same key must be throttled",
+                queriesAfterFirstPreview, engine.queryCount);
+
+        // 3. Moving onto a new key after >=25ms -> updates live swipe preview using cached context!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null),
+                        new YandexT9ProtoModels.SuggestionItem("привык", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kI.centerX(), kI.centerY(), 1070L));
+        manual.runAll();
+        assertEquals(2, ui.swipePreviewCount);
+        assertEquals("привет", ui.lastSwipePreviewSuggestions.get(0).text);
+        assertEquals("Second preview in same swipe must reuse cached ContextWindow (0 extra IPC)",
+                1, editor.textBeforeCursorCalls);
+
+        // 4. Rapid move + ACTION_UP before worker drains: pending preview is superseded by final
+        //    swipe WITHOUT flashing hideBar() on ACTION_UP!
+        int hideCountBeforeUp = ui.hideBarCount;
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), 1105L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), 1120L));
+        assertEquals("ACTION_UP handoff must not flash hideBar before final swipe commit",
+                hideCountBeforeUp, ui.hideBarCount);
+        manual.runAll();
+        assertEquals("Pending preview superseded by ACTION_UP must not fire after lift",
+                2, ui.swipePreviewCount);
+        assertEquals("всем привет", editor.getFullText());
+        assertEquals("привет", ui.lastVerbatimTyped);
+
+        // 5. ACTION_CANCEL mid-swipe hides the live swipe preview cleanly.
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 2000L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), 2050L));
+        manual.runAll();
+        assertEquals(3, ui.swipePreviewCount);
+        assertFalse(ui.barHidden);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_CANCEL,
+                0, kT.centerX(), kT.centerY(), 2080L));
+        assertTrue("ACTION_CANCEL after live swipe preview must hide bar", ui.barHidden);
+
+        // 6. Early abort in executeSwipe after ACTION_UP (e.g. locale no longer ready) must still
+        //    clean up the passive live swipe preview bar (never leave toolbar hidden/frozen).
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 3000L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), 3050L));
+        manual.runAll();
+        assertEquals(4, ui.swipePreviewCount);
+        assertFalse(ui.barHidden);
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), 3080L));
+        engine.fastReadyLocales.remove("ru");
+        manual.runAll();
+        assertTrue("Early abort in executeSwipe after ACTION_UP must hide orphaned swipe preview",
+                ui.barHidden);
+    }
+
+    @Test
+    public void testMidWordCandidateClickReplacesWholeWordWithoutLeavingTailOrAppending() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. Mid-word edit at end of text ("пр|вет" + tap 'м' -> "прм|вет"):
+        //    engine receives full word "прмвет" with empty tapPoints & willAutocorrect=false,
+        //    and candidate tap replaces BOTH halves cleanly -> "привет ".
+        FakeTextEditor editor1 = new FakeTextEditor();
+        editor1.setTextAroundCursor("пр", "вет");
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Arrays.asList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null),
+                        new YandexT9ProtoModels.SuggestionItem("прмвет", 0, "", null)),
+                true, Collections.<String>emptyList(), false);
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor1, "м", "м", 1000L));
+        assertEquals("Mid-word query must include trailing suffix after cursor",
+                "прмвет", engine.queriedInputs.get(engine.queriedInputs.size() - 1));
+        assertEquals("Mid-word query must pass empty tapPoints (length invariant)",
+                0, engine.lastQueryPointCount);
+        assertFalse("Mid-word composing must not auto-replace on Space", ui.lastWillAutocorrect);
+        assertEquals("прмвет", ui.lastVerbatimTyped);
+
+        // Mid-word Backspace pass-through reuses cached context+afterSuffix (0 extra IPCs!).
+        int ipcBeforeMidBs = editor1.textBeforeCursorCalls;
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(bsKey);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor1, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), 1100L));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor1, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), 1130L));
+        editor1.deleteSurroundingText(1, 0);
+        assertEquals("Mid-word Backspace must reuse cached context without extra Binder IPC",
+                ipcBeforeMidBs, editor1.textBeforeCursorCalls);
+        assertEquals("првет", engine.queriedInputs.get(engine.queriedInputs.size() - 1));
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor1, "м", "м", 1200L));
+
+        controller.onCandidateClicked(0, "привет", editor1);
+        assertEquals("Mid-word candidate click must delete both prefix and trailing half",
+                "привет ", editor1.getFullText());
+        assertEquals("", editor1.getAfterCursorText());
+
+        // 2. Mid-word inside a sentence ("прм|вет мир"): replaces whole word WITHOUT double space!
+        FakeTextEditor editor2 = new FakeTextEditor();
+        editor2.setTextAroundCursor("прм", "вет мир");
+        controller.onCandidateClicked(0, "привет", editor2);
+        assertEquals("Mid-word replacement before existing space must not double space",
+                "привет мир", editor2.getFullText());
+        assertEquals(" мир", editor2.getAfterCursorText());
+        assertTrue("Mid-word replacement without inserted trailing space must hide bar",
+                ui.barHidden);
+
+        // 3. Mid-word before comma ("прм|вет, мир"): replaces whole word with NO space before comma!
+        FakeTextEditor editor3 = new FakeTextEditor();
+        editor3.setTextAroundCursor("прм", "вет, мир");
+        controller.onCandidateClicked(0, "привет", editor3);
+        assertEquals("привет, мир", editor3.getFullText());
+        assertEquals(", мир", editor3.getAfterCursorText());
+
+        // 4. Stale showingNextWordBar while cursor sits mid-word ("при|вет") must REPLACE word,
+        //    never insert "при привет вет"!
+        FakeTextEditor editor4 = new FakeTextEditor();
+        editor4.commitText("всем ", 1);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        controller.onCandidateClicked(0, "привет", editor4); // arms showingNextWordBar=true
+        editor4.setTextAroundCursor("при", "вет");
+        controller.onCandidateClicked(0, "привет", editor4);
+        assertEquals("Stale next-word bar mid-word must replace whole word, never append",
+                "привет ", editor4.getFullText());
+
+        // 5. Failed deleteSurroundingText must NEVER append candidate onto undeleted word!
+        FakeTextEditor editor5 = new FakeTextEditor();
+        editor5.setTextAroundCursor("прм", "вет");
+        editor5.failNextDelete = true;
+        controller.onCandidateClicked(0, "привет", editor5);
+        assertEquals("Failed delete must never append candidate onto undeleted word",
+                "прмвет", editor5.getFullText());
+
+        // 6. Space mid-word ("прм|вет") must split cleanly without autocorrecting half a word!
+        FakeTextEditor editor6 = new FakeTextEditor();
+        editor6.setTextAroundCursor("пр", "вет");
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                true, Collections.<String>emptyList(), false);
+        assertFalse(tapLetterPassThrough(controller, ruLayout, editor6, "м", "м", 2000L));
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor6, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), 2100L));
+        boolean spaceConsumed = controller.onTouchEvent(
+                ruLayout, editor6, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), 2130L);
+        if (!spaceConsumed) {
+            editor6.commitText(" ", 1);
+        }
+        assertEquals("Space mid-word must split without half-word autocorrect",
+                "прм вет", editor6.getFullText());
+    }
+
+    @Test
+    public void testMultiWordDuplicatePrefixGuardPreventsBagBagRunetaAndAllowsSingleWordRepeats() {
+        FakeEngine engine = new FakeEngine("ru");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        GboardKeyLayoutInspector.KeyInfo bsKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.BACKSPACE);
+        assertNotNull(spaceKey);
+        assertNotNull(bsKey);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Pure helper checks
+        assertEquals("рунета",
+                YandexT9InputController.deduplicatePrecedingWordOverlap("баг ", "баг рунета"));
+        assertEquals("рунета",
+                YandexT9InputController.deduplicatePrecedingWordOverlap("Баг ", "баг рунета"));
+        assertEquals("баг рунета",
+                YandexT9InputController.deduplicatePrecedingWordOverlap("это ", "баг рунета"));
+        assertEquals("да",
+                YandexT9InputController.deduplicatePrecedingWordOverlap("да ", "да"));
+
+        // 1. Typing "баг рунета" when engine returns "баг рунета" (willAutocorrect=true):
+        //    must NOT highlight autocorrect and must produce "баг рунета " (never "баг баг рунета ")!
+        FakeTextEditor editor1 = new FakeTextEditor();
+        editor1.commitText("баг ", 1);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("баг рунета", 1, "main", null)),
+                true, Collections.<String>emptyList(), false);
+        long t = 1000L;
+        for (String ch : new String[]{"р", "у", "н", "е", "т", "а"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor1, ch, ch, t));
+            t += 40L;
+        }
+        assertFalse("Multi-word overlap collapsing to typed word must not arm autocorrect",
+                ui.lastWillAutocorrect);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor1, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor1, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor1.commitText(" ", 1);
+        assertEquals("баг рунета ", editor1.getFullText());
+
+        // 2. Typing "баг рунетс" with engine returning "баг рунета" (willAutocorrect=true):
+        //    autocorrects to "баг рунета " (not "баг баг рунета ") and 1-tap Backspace undoes cleanly!
+        FakeTextEditor editor2 = new FakeTextEditor();
+        editor2.commitText("баг ", 1);
+        t += 200L;
+        for (String ch : new String[]{"р", "у", "н", "е", "т", "с"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor2, ch, ch, t));
+            t += 40L;
+        }
+        assertTrue(ui.lastWillAutocorrect);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor2, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor2, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        assertEquals("баг рунета ", editor2.getFullText());
+
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor2, YandexT9InputController.ACTION_DOWN,
+                0, bsKey.centerX(), bsKey.centerY(), t + 80L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor2, YandexT9InputController.ACTION_UP,
+                0, bsKey.centerX(), bsKey.centerY(), t + 110L));
+        assertEquals("1-tap Backspace undo must restore original typo after overlap dedup",
+                "баг рунетс", editor2.getFullText());
+
+        // 3. Tapping candidate "баг рунета" after "баг рунетс" also deduplicates cleanly.
+        controller.onCandidateClicked(0, "баг рунета", editor2);
+        assertEquals("баг рунета ", editor2.getFullText());
+
+        // 4. Swiping "баг рунета" right after "баг" also deduplicates cleanly.
+        FakeTextEditor editor3 = new FakeTextEditor();
+        editor3.commitText("баг", 1);
+        GboardKeyLayoutInspector.KeyInfo kR = findKeyByText(ruLayout, "р");
+        GboardKeyLayoutInspector.KeyInfo kA = findKeyByText(ruLayout, "а");
+        assertNotNull(kR);
+        assertNotNull(kA);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor3, YandexT9InputController.ACTION_DOWN,
+                0, kR.centerX(), kR.centerY(), t + 400L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor3, YandexT9InputController.ACTION_MOVE,
+                0, kA.centerX(), kA.centerY(), t + 460L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor3, YandexT9InputController.ACTION_UP,
+                0, kA.centerX(), kA.centerY(), t + 500L));
+        assertEquals("баг рунета", editor3.getFullText());
+    }
+
+    @Test
+    public void testPersonalDictionaryBlocksOneOffTyposAndAbandonedFragmentsUntilThreeOccurrences() {
+        FakeEngine engine = new FakeEngine("ru");
+        engine.defaultKnownDictionary = false;
+        engine.knownDictionaryWords.add("привет");
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        GboardKeyLayoutInspector.KeyInfo spaceKey = findKeyByKind(
+                ruLayout, GboardKeyLayoutInspector.KeyKind.SPACE);
+        assertNotNull(spaceKey);
+
+        YandexT9InputController controller = newController(engine, neuro, settings, ui);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // 1. One-off OOV typo "прмвет" + Space must NOT be saved to personal dictionary!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("прмвет", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        long t = 1000L;
+        for (String ch : new String[]{"п", "р", "м", "в", "е", "т"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 40L;
+        }
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        assertTrue("1-time OOV typo 'прмвет' must not pollute personal dictionary",
+                engine.acceptedRecords.isEmpty());
+
+        // 2. Tapping verbatim left card (index = -1) for OOV "багтрунета" once must NOT learn it!
+        t += 200L;
+        for (String ch : new String[]{"б", "а", "г", "т", "р", "у", "н", "е", "т", "а"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 30L;
+        }
+        controller.onCandidateClicked(-1, "багтрунета", editor);
+        assertTrue("1-time verbatim OOV tap 'багтрунета' must not pollute personal dictionary",
+                engine.acceptedRecords.isEmpty());
+
+        // 3. Abandoned partial tap fragment ("прм") interrupted by a swipe must NOT be learned!
+        t += 200L;
+        for (String ch : new String[]{"п", "р", "м"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 30L;
+        }
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo kT = findKeyByText(ruLayout, "т");
+        assertNotNull(kP);
+        assertNotNull(kT);
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), t));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), t + 60L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kT.centerX(), kT.centerY(), t + 100L));
+        assertTrue("Abandoned pre-swipe tap fragment 'прм' must never be recorded",
+                engine.acceptedRecords.isEmpty());
+
+        // 4. Known dictionary word "привет" IS learned immediately on first Space!
+        t += 300L;
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        assertEquals(Collections.singletonList("привет->привет"), engine.acceptedRecords);
+        engine.acceptedRecords.clear();
+
+        // 5. Legitimate custom OOV word ("зубк") is learned ONLY on the 3rd distinct acceptance!
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("зубк", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            t += 200L;
+            for (String ch : new String[]{"з", "у", "б", "к"}) {
+                assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+                t += 30L;
+            }
+            assertFalse(controller.onTouchEvent(
+                    ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, spaceKey.centerX(), spaceKey.centerY(), t));
+            assertFalse(controller.onTouchEvent(
+                    ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+            editor.commitText(" ", 1);
+            if (attempt < 3) {
+                assertTrue("OOV word must not be learned on attempt " + attempt,
+                        engine.acceptedRecords.isEmpty());
+            } else {
+                assertEquals("Deliberate OOV word should be learned on 3rd occurrence",
+                        Collections.singletonList("зубк->зубк"), engine.acceptedRecords);
+            }
+        }
+
+        // 6. Personal dict clear epoch flushes half-counted in-memory OOV counts (2 before clear +
+        //    1 after clear must NOT learn the word!).
+        engine.acceptedRecords.clear();
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("абыр", 0, "", null)),
+                false, Collections.<String>emptyList(), false);
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            t += 200L;
+            for (String ch : new String[]{"а", "б", "ы", "р"}) {
+                assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+                t += 30L;
+            }
+            assertFalse(controller.onTouchEvent(
+                    ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                    0, spaceKey.centerX(), spaceKey.centerY(), t));
+            assertFalse(controller.onTouchEvent(
+                    ruLayout, editor, YandexT9InputController.ACTION_UP,
+                    0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+            editor.commitText(" ", 1);
+        }
+        assertTrue(engine.acceptedRecords.isEmpty());
+        engine.personalDictClearEpoch++;
+        t += 200L;
+        for (String ch : new String[]{"а", "б", "ы", "р"}) {
+            assertFalse(tapLetterPassThrough(controller, ruLayout, editor, ch, ch, t));
+            t += 30L;
+        }
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, spaceKey.centerX(), spaceKey.centerY(), t));
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, spaceKey.centerX(), spaceKey.centerY(), t + 30L));
+        editor.commitText(" ", 1);
+        assertTrue("Personal dict clear epoch must reset partial in-memory OOV counts",
+                engine.acceptedRecords.isEmpty());
+
+        // 7. Pure eligibility checks reject digits, single chars, and spaces.
+        assertFalse(YandexT9InputController.isEligiblePersonalDictWord("п"));
+        assertFalse(YandexT9InputController.isEligiblePersonalDictWord("12345"));
+        assertFalse(YandexT9InputController.isEligiblePersonalDictWord("v5"));
+        assertFalse(YandexT9InputController.isEligiblePersonalDictWord("баг рунета"));
+        assertTrue(YandexT9InputController.isEligiblePersonalDictWord("кто-то"));
+        assertTrue(YandexT9InputController.isEligiblePersonalDictWord("don't"));
+    }
+
     // ---- Test Helpers ----
 
     private static List<Integer> codePointsOf(String text) {
@@ -3124,7 +3628,9 @@ public final class YandexT9InputStateMachineTest {
 
     private static final class FakeTextEditor implements YandexT9InputController.TextEditorPort {
         private final StringBuilder committed = new StringBuilder();
+        private final StringBuilder afterCursor = new StringBuilder();
         private String composing = "";
+        boolean failNextDelete;
         int batchEditCount;
         int activeBatchDepth;
         int textBeforeCursorCalls;
@@ -3132,19 +3638,44 @@ public final class YandexT9InputStateMachineTest {
         int finishComposingCount;
         final List<String> committedTexts = new ArrayList<>();
 
+        synchronized void setTextAroundCursor(String before, String after) {
+            committed.setLength(0);
+            if (before != null) {
+                committed.append(before);
+            }
+            composing = "";
+            afterCursor.setLength(0);
+            if (after != null) {
+                afterCursor.append(after);
+            }
+        }
+
+        synchronized String getAfterCursorText() {
+            return afterCursor.toString();
+        }
+
         synchronized String getFullText() {
-            return committed.toString() + composing;
+            return committed.toString() + composing + afterCursor.toString();
         }
 
         @Override
         public synchronized CharSequence getTextBeforeCursor(int n) {
             textBeforeCursorCalls++;
-            String full = getFullText();
-            if (n <= 0 || full.isEmpty()) {
+            String before = committed.toString() + composing;
+            if (n <= 0 || before.isEmpty()) {
                 return "";
             }
-            int start = Math.max(0, full.length() - n);
-            return full.substring(start);
+            int start = Math.max(0, before.length() - n);
+            return before.substring(start);
+        }
+
+        @Override
+        public synchronized CharSequence getTextAfterCursor(int n) {
+            if (n <= 0 || afterCursor.length() == 0) {
+                return "";
+            }
+            int end = Math.min(n, afterCursor.length());
+            return afterCursor.substring(0, end);
         }
 
         @Override
@@ -3176,8 +3707,14 @@ public final class YandexT9InputStateMachineTest {
         public synchronized boolean deleteSurroundingText(int beforeLength, int afterLength) {
             deleteCount++;
             finishComposingText();
-            int toDelete = Math.min(beforeLength, committed.length());
-            committed.delete(committed.length() - toDelete, committed.length());
+            if (failNextDelete) {
+                failNextDelete = false;
+                return false;
+            }
+            int toDeleteBefore = Math.min(Math.max(0, beforeLength), committed.length());
+            committed.delete(committed.length() - toDeleteBefore, committed.length());
+            int toDeleteAfter = Math.min(Math.max(0, afterLength), afterCursor.length());
+            afterCursor.delete(0, toDeleteAfter);
             return true;
         }
 
@@ -3287,6 +3824,10 @@ public final class YandexT9InputStateMachineTest {
         List<YandexT9ProtoModels.TouchPoint> lastQueryPoints = Collections.emptyList();
         int lastCapMode;
         boolean lastAutocorrectEnabled = true;
+        boolean defaultKnownDictionary = true;
+        long personalDictClearEpoch;
+        final Set<String> knownDictionaryWords = new HashSet<>();
+        final List<String> acceptedRecords = new ArrayList<>();
         String lastAcceptedRecord = "";
         String lastAcceptedLocale = "";
         volatile CountDownLatch queryEnteredLatch;
@@ -3364,10 +3905,25 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
+        public synchronized boolean isKnownDictionaryWord(String locale, String word) {
+            if (defaultKnownDictionary) {
+                return true;
+            }
+            return word != null
+                    && knownDictionaryWords.contains(word.toLowerCase(java.util.Locale.ROOT));
+        }
+
+        @Override
+        public synchronized long getPersonalDictClearEpoch() {
+            return personalDictClearEpoch;
+        }
+
+        @Override
         public synchronized void recordAcceptedWord(String locale, String typedWord,
                 String acceptedWord, String prevWord, boolean isSwipe) {
             lastAcceptedLocale = locale != null ? locale : "";
             lastAcceptedRecord = typedWord + "->" + acceptedWord;
+            acceptedRecords.add(lastAcceptedRecord);
         }
 
         @Override
@@ -3448,6 +4004,8 @@ public final class YandexT9InputStateMachineTest {
         long lastSyntheticCancelDownTimeMs;
         int swipeTrailUpdateCount;
         int swipeTrailClearCount;
+        int swipePreviewCount;
+        int hideBarCount;
         int runOnUiThreadCount;
         boolean setupBannerShown;
         boolean barHidden;
@@ -3458,6 +4016,8 @@ public final class YandexT9InputStateMachineTest {
         String nativeCenterCandidateText;
         final List<String> composingUiNotifications = new ArrayList<>();
         List<YandexT9ProtoModels.SuggestionItem> lastSuggestions = Collections.emptyList();
+        List<YandexT9ProtoModels.SuggestionItem> lastSwipePreviewSuggestions =
+                Collections.emptyList();
 
         @Override
         public synchronized void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
@@ -3472,6 +4032,15 @@ public final class YandexT9InputStateMachineTest {
         }
 
         @Override
+        public synchronized void showSwipePreview(
+                List<YandexT9ProtoModels.SuggestionItem> suggestions) {
+            barHidden = false;
+            swipePreviewCount++;
+            lastSwipePreviewSuggestions = suggestions != null
+                    ? suggestions : Collections.emptyList();
+        }
+
+        @Override
         public synchronized void showSetupBanner() {
             barHidden = false;
             setupBannerShown = true;
@@ -3480,6 +4049,7 @@ public final class YandexT9InputStateMachineTest {
         @Override
         public synchronized void hideBar() {
             barHidden = true;
+            hideBarCount++;
         }
 
         @Override

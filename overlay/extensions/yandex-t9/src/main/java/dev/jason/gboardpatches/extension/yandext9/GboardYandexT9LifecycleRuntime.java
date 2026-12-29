@@ -753,6 +753,46 @@ public final class GboardYandexT9LifecycleRuntime {
         }
 
         @Override
+        public void showSwipePreview(List<YandexT9ProtoModels.SuggestionItem> suggestions) {
+            final long renderGen = uiRenderGeneration.incrementAndGet();
+            postToMain(() -> {
+                if (uiRenderGeneration.get() != renderGen) {
+                    return;
+                }
+                View inputView = resolveInputView();
+                if (suggestions == null || suggestions.isEmpty()) {
+                    hideBarInPlaceNow(inputView);
+                    return;
+                }
+                boolean boundNative = GboardNativeCandidateBridge.bindCandidatesAndReportBound(
+                        inputView, suggestions, "", false);
+                if (boundNative) {
+                    hideOverlayOnlyNow(inputView);
+                    return;
+                }
+                // Gboard's header is currently showing toolbar icons (no candidate slots yet):
+                // show passive transparent 3-slot swipe preview over untouched Frosted Glass.
+                GboardNativeCandidateBridge.clear();
+                View softKeyboardView;
+                synchronized (LOCK) {
+                    softKeyboardView = activeSoftKeyboardView.get();
+                }
+                YandexT9CandidateBarView.Placement placement =
+                        YandexT9CandidateBarView.resolvePlacement(inputView, softKeyboardView);
+                if (placement == null) {
+                    return;
+                }
+                YandexT9CandidateBarView.Handle handle =
+                        YandexT9CandidateBarView.showSwipePreview(placement, suggestions);
+                if (handle != null) {
+                    synchronized (LOCK) {
+                        activeBarHandle = new WeakReference<>(handle);
+                    }
+                }
+            });
+        }
+
+        @Override
         public void showSetupBanner() {
             final long renderGen = uiRenderGeneration.incrementAndGet();
             postToMain(() -> {

@@ -427,6 +427,27 @@ public final class YandexT9AssetManager {
         }
     }
 
+    public boolean deleteAllPersonalDictionaries() {
+        synchronized (downloadLock) {
+            File personalDir = new File(dataRootDir, PERSONAL_SUBDIR);
+            if (!personalDir.exists()) {
+                return true;
+            }
+            File[] children = personalDir.listFiles();
+            if (children == null) {
+                return false;
+            }
+            if (children.length == 0) {
+                return true;
+            }
+            boolean allDeleted = true;
+            for (int i = 0; i < children.length; i++) {
+                allDeleted &= deleteRecursively(children[i]);
+            }
+            return allDeleted;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Internal download, verification, and atomic commit helpers
     // -------------------------------------------------------------------------

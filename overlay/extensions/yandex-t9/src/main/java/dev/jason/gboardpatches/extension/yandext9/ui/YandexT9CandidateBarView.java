@@ -205,6 +205,39 @@ public final class YandexT9CandidateBarView {
     }
 
     /**
+     * Displays a passive transparent 3-slot live swipe preview docked over Gboard's header strip
+     * when Gboard's native header is still in toolbar mode (zero visible native candidate cards).
+     * Suppresses only middle toolbar icons while keeping {@code [⊞]}, {@code [🎙]}, and Frosted
+     * Glass untouched.
+     */
+    public static Handle showSwipePreview(
+            Placement placement,
+            List<YandexT9ProtoModels.SuggestionItem> suggestions) {
+        if (placement == null || placement.host == null || !placement.host.isAttachedToWindow()) {
+            return null;
+        }
+        GboardNativeCandidateBridge.SlotAssignment assignment =
+                GboardNativeCandidateBridge.planSlots(suggestions, "", false, 3);
+        if (!assignment.hasContent) {
+            hideFrom(placement.host);
+            return null;
+        }
+        FrameLayout host = placement.host;
+        ThemeTokens tokens = resolveThemeTokens(
+                host, placement.headerHolder, placement.activeSoftKeyboardView, false);
+        CandidateBarRoot root = getOrAttachRoot(host, placement, tokens);
+        root.bindSwipePreview(assignment, tokens);
+        if (placement.headerHolder != null) {
+            GboardNativeCandidateBridge.suppressMiddleToolbarViews(placement.headerHolder);
+        } else {
+            GboardNativeCandidateBridge.restoreMiddleToolbarViews();
+        }
+        root.setVisibility(View.VISIBLE);
+        bringToFrontIfNeeded(host, root);
+        return new Handle(root);
+    }
+
+    /**
      * Hides the persistent banner container in place without detaching it and immediately restores
      * any suppressed middle toolbar icons inside Gboard's header.
      */
@@ -1551,6 +1584,7 @@ public final class YandexT9CandidateBarView {
         private static final int MODE_NONE = 0;
         private static final int MODE_NEURO = 1;
         private static final int MODE_SETUP = 2;
+        private static final int MODE_SWIPE_PREVIEW = 3;
 
         private final LinearLayout neuroRow;
         private final LinearLayout neuroPill;
@@ -1562,8 +1596,13 @@ public final class YandexT9CandidateBarView {
         private final TextView setupCta;
         private final VectorIconView setupDismissBtn;
 
+        private final LinearLayout swipePreviewRow;
+        private final TextView[] swipeSlotViews = new TextView[3];
+        private final View[] swipeDividers = new View[2];
+
         private int activeMode = MODE_NONE;
         private ThemeTokens lastAppliedTokens;
+        private boolean swipePreviewStyled;
         private boolean lastDockedOnHeader;
 
         private WeakReference<View> observedHeaderRef = new WeakReference<>(null);
@@ -1722,6 +1761,51 @@ public final class YandexT9CandidateBarView {
             setupRow.setVisibility(View.GONE);
             addView(setupRow, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            // 3. Passive transparent 3-slot live swipe preview strip (toolbar-mode fallback).
+            swipePreviewRow = new LinearLayout(context);
+            swipePreviewRow.setOrientation(LinearLayout.HORIZONTAL);
+            swipePreviewRow.setGravity(Gravity.CENTER_VERTICAL);
+            swipePreviewRow.setPadding(padH, 0, padH, 0);
+            swipePreviewRow.setClickable(false);
+            swipePreviewRow.setFocusable(false);
+
+            int slotPadH = dp(context, 6);
+            int dividerW = dp(context, 1);
+            int dividerH = dp(context, 18);
+            for (int i = 0; i < 3; i++) {
+                TextView slotView = new TextView(context);
+                slotView.setGravity(Gravity.CENTER);
+                slotView.setMaxLines(1);
+                slotView.setHorizontallyScrolling(false);
+                slotView.setEllipsize(TextUtils.TruncateAt.END);
+                slotView.setIncludeFontPadding(false);
+                slotView.setPadding(slotPadH, 0, slotPadH, 0);
+                slotView.setClickable(false);
+                slotView.setFocusable(false);
+                if (i == 1) {
+                    slotView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+                    slotView.setTypeface(TYPEFACE_MEDIUM);
+                } else {
+                    slotView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+                    slotView.setTypeface(Typeface.DEFAULT);
+                }
+                swipeSlotViews[i] = slotView;
+                swipePreviewRow.addView(slotView, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                if (i < 2) {
+                    View divider = new View(context);
+                    divider.setClickable(false);
+                    divider.setFocusable(false);
+                    swipeDividers[i] = divider;
+                    swipePreviewRow.addView(divider, new LinearLayout.LayoutParams(
+                            dividerW, dividerH));
+                }
+            }
+
+            swipePreviewRow.setVisibility(View.GONE);
+            addView(swipePreviewRow, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
         void applyPlacementAndTheme(Placement placement, ThemeTokens tokens) {
@@ -1781,7 +1865,9 @@ public final class YandexT9CandidateBarView {
                 ThemeTokens tokens,
                 Listener listener) {
             activeMode = MODE_NEURO;
+            setClickable(true);
             setupRow.setVisibility(View.GONE);
+            swipePreviewRow.setVisibility(View.GONE);
             neuroRow.setVisibility(View.VISIBLE);
 
             applyNeuroStyling(tokens);
@@ -1808,7 +1894,9 @@ public final class YandexT9CandidateBarView {
 
         void bindSetupBanner(ThemeTokens tokens, Listener listener) {
             activeMode = MODE_SETUP;
+            setClickable(true);
             neuroRow.setVisibility(View.GONE);
+            swipePreviewRow.setVisibility(View.GONE);
             setupRow.setVisibility(View.VISIBLE);
 
             applySetupStyling(tokens);
@@ -1831,13 +1919,58 @@ public final class YandexT9CandidateBarView {
             lastAppliedTokens = tokens;
         }
 
+        void bindSwipePreview(
+                GboardNativeCandidateBridge.SlotAssignment assignment,
+                ThemeTokens tokens) {
+            activeMode = MODE_SWIPE_PREVIEW;
+            setClickable(false);
+            neuroRow.setVisibility(View.GONE);
+            setupRow.setVisibility(View.GONE);
+            swipePreviewRow.setVisibility(View.VISIBLE);
+
+            applySwipePreviewStyling(tokens);
+            String leftText = assignment.texts.length > 0 && assignment.texts[0] != null
+                    ? assignment.texts[0] : "";
+            String centerText = assignment.texts.length > 1 && assignment.texts[1] != null
+                    ? assignment.texts[1] : "";
+            String rightText = assignment.texts.length > 2 && assignment.texts[2] != null
+                    ? assignment.texts[2] : "";
+            setTextIfChanged(swipeSlotViews[0], leftText);
+            setTextIfChanged(swipeSlotViews[1], centerText);
+            setTextIfChanged(swipeSlotViews[2], rightText);
+            swipeDividers[0].setVisibility(leftText.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+            swipeDividers[1].setVisibility(rightText.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+            lastAppliedTokens = tokens;
+        }
+
         void reapplyActiveModeStyling(ThemeTokens tokens) {
             if (activeMode == MODE_NEURO) {
                 applyNeuroStylingForce(tokens);
             } else if (activeMode == MODE_SETUP) {
                 applySetupStylingForce(tokens);
+            } else if (activeMode == MODE_SWIPE_PREVIEW) {
+                applySwipePreviewStylingForce(tokens);
             }
             lastAppliedTokens = tokens;
+        }
+
+        private void applySwipePreviewStyling(ThemeTokens tokens) {
+            if (lastAppliedTokens == null
+                    || !lastAppliedTokens.sameVisualPalette(tokens)
+                    || !swipePreviewStyled) {
+                applySwipePreviewStylingForce(tokens);
+            }
+        }
+
+        private void applySwipePreviewStylingForce(ThemeTokens tokens) {
+            for (int i = 0; i < swipeSlotViews.length; i++) {
+                swipeSlotViews[i].setTextColor(tokens.primaryText);
+            }
+            int dividerColor = withAlpha(tokens.secondaryText, 0x44);
+            for (int i = 0; i < swipeDividers.length; i++) {
+                swipeDividers[i].setBackgroundColor(dividerColor);
+            }
+            swipePreviewStyled = true;
         }
 
         private void applyNeuroStyling(ThemeTokens tokens) {

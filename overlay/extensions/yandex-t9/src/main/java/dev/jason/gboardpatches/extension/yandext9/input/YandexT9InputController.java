@@ -10,8 +10,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -68,9 +70,16 @@ public final class YandexT9InputController {
     public static final long FAST_SPACE_WAIT_MS = 15L;
 
     private static final int CONTEXT_LOOKBACK_CHARS = 256;
+    private static final int AFTER_CURSOR_LOOKAHEAD_CHARS = 64;
     private static final int NEXT_WORD_TAIL_CHARS = 32;
     private static final int MAX_SWIPE_POINTS = 256;
     private static final float SWIPE_DISTANCE_KEY_WIDTH_FACTOR = 0.55f;
+    private static final long SWIPE_PREVIEW_MIN_INTERVAL_MS = 45L;
+    private static final long SWIPE_PREVIEW_NEW_KEY_MIN_INTERVAL_MS = 25L;
+    private static final float SWIPE_PREVIEW_MIN_MOVE_FACTOR = 0.35f;
+    private static final int MAX_LEARNED_WORD_LENGTH = 32;
+    private static final int OOV_LEARN_MIN_OCCURRENCES = 3;
+    private static final int OOV_SEEN_CACHE_MAX_ENTRIES = 256;
     private static final int MIN_NEURO_WORDS = 3;
     private static final int MIN_NEURO_CHARS = 14;
     private static final int MAX_NEURO_CHARS = 240;
@@ -113,6 +122,14 @@ public final class YandexT9InputController {
                 boolean startOfSentence, String fullContext, String packageName, boolean isSwipe,
                 int capitalizationMode, boolean autocorrectEnabled);
 
+        default boolean isKnownDictionaryWord(String locale, String word) {
+            return true;
+        }
+
+        default long getPersonalDictClearEpoch() {
+            return 0L;
+        }
+
         void recordAcceptedWord(String locale, String typedWord, String acceptedWord,
                 String prevWord, boolean isSwipe);
 
@@ -127,6 +144,10 @@ public final class YandexT9InputController {
 
     public interface TextEditorPort {
         CharSequence getTextBeforeCursor(int n);
+
+        default CharSequence getTextAfterCursor(int n) {
+            return "";
+        }
 
         boolean setComposingText(CharSequence text, int newCursorPosition);
 
@@ -167,6 +188,10 @@ public final class YandexT9InputController {
         void showCandidates(List<YandexT9ProtoModels.SuggestionItem> suggestions,
                 String verbatimTyped, boolean willAutocorrect,
                 String neuroOriginal, String neuroCorrected);
+
+        default void showSwipePreview(List<YandexT9ProtoModels.SuggestionItem> suggestions) {
+            showCandidates(suggestions, "", false, null, null);
+        }
 
         void showSetupBanner();
 
@@ -327,14 +352,19 @@ public final class YandexT9InputController {
         final String acceptedWord;
         final String prevWord;
         final boolean isSwipe;
+        final boolean fromEngineSuggestion;
+        final boolean confirmedDictionaryWord;
 
         AcceptedWordTask(String layoutLocale, String typedWord, String acceptedWord,
-                String prevWord, boolean isSwipe) {
+                String prevWord, boolean isSwipe, boolean fromEngineSuggestion,
+                boolean confirmedDictionaryWord) {
             this.layoutLocale = layoutLocale;
             this.typedWord = typedWord;
             this.acceptedWord = acceptedWord;
             this.prevWord = prevWord;
             this.isSwipe = isSwipe;
+            this.fromEngineSuggestion = fromEngineSuggestion;
+            this.confirmedDictionaryWord = confirmedDictionaryWord;
         }
     }
 
@@ -384,31 +414,71 @@ public final class YandexT9InputController {
         final String editorPrefix;
         final String reconciledFullWord;
         final boolean shouldReverifyOnNextTap;
+        final String afterWordSuffix;
 
         ResolvedWordContext(ContextWindow context, String editorPrefix,
-                String reconciledFullWord, boolean shouldReverifyOnNextTap) {
+                String reconciledFullWord, boolean shouldReverifyOnNextTap,
+                String afterWordSuffix) {
             this.context = context;
             this.editorPrefix = editorPrefix != null ? editorPrefix : "";
             this.reconciledFullWord = reconciledFullWord != null ? reconciledFullWord : "";
             this.shouldReverifyOnNextTap = shouldReverifyOnNextTap;
+            this.afterWordSuffix = afterWordSuffix != null ? afterWordSuffix : "";
         }
     }
 
     private static final class AutocorrectCommitOutcome {
         final boolean replaced;
         final String originalWord;
+        final String committedWord;
 
-        private AutocorrectCommitOutcome(boolean replaced, String originalWord) {
+        private AutocorrectCommitOutcome(boolean replaced, String originalWord,
+                String committedWord) {
             this.replaced = replaced;
             this.originalWord = originalWord != null ? originalWord : "";
+            this.committedWord = committedWord != null ? committedWord : this.originalWord;
         }
 
-        static AutocorrectCommitOutcome replaced(String originalWord) {
-            return new AutocorrectCommitOutcome(true, originalWord);
+        static AutocorrectCommitOutcome replaced(String originalWord, String committedWord) {
+            return new AutocorrectCommitOutcome(true, originalWord, committedWord);
         }
 
         static AutocorrectCommitOutcome preserved(String originalWord) {
-            return new AutocorrectCommitOutcome(false, originalWord);
+            return new AutocorrectCommitOutcome(false, originalWord, originalWord);
+        }
+    }
+
+    private static final class PendingSwipePreview {
+        final long sessionGen;
+        final long swipeGestureGen;
+        final String locale;
+        final List<YandexT9ProtoModels.TouchPoint> points;
+        final boolean shiftedAtStart;
+        final boolean fieldCapChars;
+        final boolean fieldCapWords;
+        final boolean userCapsLockSnapshot;
+        final boolean userSingleShiftSnapshot;
+        final boolean shiftConsumedSnapshot;
+        final String packageName;
+        final TextEditorPort editor;
+
+        PendingSwipePreview(long sessionGen, long swipeGestureGen, String locale,
+                List<YandexT9ProtoModels.TouchPoint> points, boolean shiftedAtStart,
+                boolean fieldCapChars, boolean fieldCapWords, boolean userCapsLockSnapshot,
+                boolean userSingleShiftSnapshot, boolean shiftConsumedSnapshot,
+                String packageName, TextEditorPort editor) {
+            this.sessionGen = sessionGen;
+            this.swipeGestureGen = swipeGestureGen;
+            this.locale = locale;
+            this.points = points;
+            this.shiftedAtStart = shiftedAtStart;
+            this.fieldCapChars = fieldCapChars;
+            this.fieldCapWords = fieldCapWords;
+            this.userCapsLockSnapshot = userCapsLockSnapshot;
+            this.userSingleShiftSnapshot = userSingleShiftSnapshot;
+            this.shiftConsumedSnapshot = shiftConsumedSnapshot;
+            this.packageName = packageName;
+            this.editor = editor;
         }
     }
 
@@ -504,6 +574,7 @@ public final class YandexT9InputController {
 
     // Composing & suggestion state (guarded by stateLock)
     private final StringBuilder composingWord = new StringBuilder();
+    private String composingAfterSuffix = "";
     private final List<YandexT9ProtoModels.TouchPoint> composingTapPoints = new ArrayList<>();
     private long composingStartTimeMs;
     private long lastComposingEditMonotonicMs;
@@ -524,6 +595,8 @@ public final class YandexT9InputController {
     private long lastCommitMonotonicMs;
     private String lastBarLocale = "";
     private boolean autoInsertedTrailingSpace;
+    private long swipeGestureGen;
+    private boolean swipePreviewShown;
 
     // Shift / Auto-Shift tracking (guarded by stateLock)
     private boolean userSingleShift;
@@ -548,6 +621,10 @@ public final class YandexT9InputController {
     private boolean gestureConsumed;
     private boolean swiping;
     private boolean swipeStartedShifted;
+    private long lastSwipePreviewEnqueueMs;
+    private int lastSwipePreviewVisitedKeys;
+    private float lastSwipePreviewX;
+    private float lastSwipePreviewY;
     private final List<PointerTrack> activePointers = new ArrayList<>(4);
     private final List<YandexT9ProtoModels.TouchPoint> swipePoints = new ArrayList<>();
     private final Set<GboardKeyLayoutInspector.KeyInfo> visitedLetterKeys = new LinkedHashSet<>();
@@ -560,11 +637,26 @@ public final class YandexT9InputController {
     private final ArrayDeque<AcceptedWordTask> pendingAcceptedWords = new ArrayDeque<>();
     private PendingSwipe pendingSwipe;
     private PendingQuery pendingQuery;
+    private PendingSwipePreview pendingSwipePreview;
     private PendingPostCommit pendingPostCommit;
     private long cachedWordContextSessionGen = -1L;
     private long cachedWordContextWordGen = -1L;
     private ContextWindow cachedWordContext;
     private String cachedWordEditorPrefix = "";
+    private String cachedWordAfterSuffix = "";
+    private long cachedSwipeContextSessionGen = -1L;
+    private long cachedSwipeContextGestureGen = -1L;
+    private ContextWindow cachedSwipeContext;
+
+    // Bounded in-memory LRU tracking OOV words before admitting them to personal dictionary.
+    private long lastObservedClearEpoch;
+    private final Map<String, Integer> oovSeenCounts =
+            new LinkedHashMap<String, Integer>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+                    return size() > OOV_SEEN_CACHE_MAX_ENTRIES;
+                }
+            };
 
     private final Runnable workerDrainTask = new Runnable() {
         @Override
@@ -946,7 +1038,7 @@ public final class YandexT9InputController {
         synchronized (stateLock) {
             pendingNeuroOriginal = null;
             pendingNeuroCorrected = null;
-            verbatim = composingWord.toString();
+            verbatim = composingWord.toString() + composingAfterSuffix;
             currentSuggestions = lastResult != null
                     ? lastResult.suggestions
                     : Collections.<YandexT9ProtoModels.SuggestionItem>emptyList();
@@ -1210,74 +1302,104 @@ public final class YandexT9InputController {
 
         String before = safeTextBeforeCursor(
                 editor, Math.max(CONTEXT_LOOKBACK_CHARS, rawWord.length() + 16)).toString();
+        String after = safeTextAfterCursor(editor, AFTER_CURSOR_LOOKAHEAD_CHARS).toString();
         String liveWord = extractTrailingWordToken(before);
+        String afterWord = extractLeadingWordToken(after);
         String typedForStats = rawWord;
+        boolean isExplicitNextWord = wasNextWordBar && rawWord.isEmpty() && liveWord.isEmpty();
+        boolean committed = true;
+        boolean insertedTrailingSpace;
+        String effectiveCandidate;
 
-        if (wasNextWordBar && rawWord.isEmpty()) {
+        if (isExplicitNextWord) {
             // Explicit next-word prediction bar: never delete the previous committed word.
+            effectiveCandidate = deduplicatePrecedingWordOverlap(before, candidateText);
             boolean needsLeadingSpace = needsLeadingSpaceBeforeWord(before);
+            String trailingSpace = (!after.isEmpty() && !needsTrailingSpaceBefore(after))
+                    ? "" : " ";
+            insertedTrailingSpace = !trailingSpace.isEmpty();
             commitDelimiterPreservingWord(
-                    editor, (needsLeadingSpace ? " " : "") + candidateText + " ");
+                    editor, (needsLeadingSpace ? " " : "") + effectiveCandidate + trailingSpace);
         } else {
-            // Active word / composing candidate tap (including when composingWord desynced or
-            // cleared after Backspace/long-press/hit-bias): ALWAYS resolve the full contiguous
-            // word token right before the cursor so we never leave partial prefixes ("послетние")
-            // or append " " + candidate after a misspelled word!
-            String targetToDelete;
+            // Active word / composing candidate tap (including mid-word cursor placement or when
+            // composingWord desynced after Backspace/long-press/hit-bias): ALWAYS resolve BOTH
+            // the contiguous word token before cursor AND any trailing word suffix after cursor
+            // so we replace the whole word cleanly and never leave trailing halves or append.
+            String targetBefore;
             if (!rawWord.isEmpty()
                     && endsWithIgnoreCase(before, rawWord)
                     && rawWord.length() > liveWord.length()) {
-                targetToDelete = before.substring(before.length() - rawWord.length());
+                targetBefore = before.substring(before.length() - rawWord.length());
             } else {
-                targetToDelete = liveWord;
+                targetBefore = liveWord;
             }
+            String targetAfter = !targetBefore.isEmpty() ? afterWord : "";
+            String beforeTarget = before.substring(0, before.length() - targetBefore.length());
+            String afterRemainder = after.substring(targetAfter.length());
+            effectiveCandidate = deduplicatePrecedingWordOverlap(beforeTarget, candidateText);
+            String trailingSpace = (!afterRemainder.isEmpty()
+                    && !needsTrailingSpaceBefore(afterRemainder)) ? "" : " ";
 
-            if (!targetToDelete.isEmpty()) {
-                if (typedForStats.isEmpty()) {
-                    typedForStats = targetToDelete;
-                }
-                if (candidateText.equals(targetToDelete)) {
-                    commitDelimiterPreservingWord(editor, " ");
+            if (!targetBefore.isEmpty() || !targetAfter.isEmpty()) {
+                typedForStats = targetBefore + targetAfter;
+                if (targetAfter.isEmpty() && effectiveCandidate.equals(targetBefore)) {
+                    insertedTrailingSpace = !trailingSpace.isEmpty();
+                    commitDelimiterPreservingWord(editor, trailingSpace);
                 } else {
+                    boolean deleted = false;
                     editor.beginBatchEdit();
                     try {
                         editor.finishComposingText();
-                        if (editor.deleteSurroundingText(targetToDelete.length(), 0)) {
-                            editor.commitText(candidateText + " ", 1);
-                        } else {
-                            boolean needsLeadingSpace = needsLeadingSpaceBeforeWord(before);
-                            editor.commitText(
-                                    (needsLeadingSpace ? " " : "") + candidateText + " ", 1);
+                        if (editor.deleteSurroundingText(
+                                targetBefore.length(), targetAfter.length())) {
+                            editor.commitText(effectiveCandidate + trailingSpace, 1);
+                            deleted = true;
                         }
                     } finally {
                         editor.endBatchEdit();
                     }
+                    committed = deleted;
+                    insertedTrailingSpace = deleted && !trailingSpace.isEmpty();
                 }
             } else {
                 boolean needsLeadingSpace = needsLeadingSpaceBeforeWord(before);
+                insertedTrailingSpace = !trailingSpace.isEmpty();
                 commitDelimiterPreservingWord(
-                        editor, (needsLeadingSpace ? " " : "") + candidateText + " ");
+                        editor, (needsLeadingSpace ? " " : "") + effectiveCandidate + trailingSpace);
             }
         }
 
         long sessionGen;
         long nextWordGen;
+        boolean confirmedDict;
         synchronized (stateLock) {
+            confirmedDict = isConfirmedSuggestionInLastResultLocked(candidateText)
+                    || isConfirmedSuggestionInLastResultLocked(effectiveCandidate);
             wordGeneration++;
             sessionGen = sessionGeneration;
             nextWordGen = wordGeneration;
             resetComposingStateLocked();
-            mayHaveUntrackedEditorPrefix = false;
+            mayHaveUntrackedEditorPrefix = !committed;
             lastAutocorrection = null;
-            autoInsertedTrailingSpace = true;
+            autoInsertedTrailingSpace = insertedTrailingSpace;
             lastCommitMonotonicMs = monotonicClock.nowMs();
             stateLock.notifyAll();
         }
         ui.onComposingWordUpdatedOnUiThread("");
 
-        enqueueAcceptedWord(locale, typedForStats, candidateText, prevWord, wasSwipe);
+        if (!committed) {
+            ui.hideBar();
+            return;
+        }
+        boolean fromEngineSuggestion = (index >= 0)
+                && (isExplicitNextWord || !effectiveCandidate.equalsIgnoreCase(typedForStats));
+        enqueueAcceptedWord(locale, typedForStats, effectiveCandidate, prevWord, wasSwipe,
+                fromEngineSuggestion, confirmedDict);
+        if (!insertedTrailingSpace) {
+            ui.hideBar();
+        }
         enqueuePostCommit(sessionGen, nextWordGen, locale, pkgName, editor,
-                true, true, false, null, null);
+                insertedTrailingSpace, true, false, null, null);
     }
 
     public void onNeurocorrectClicked(String originalSentence, String correctedSentence,
@@ -1617,7 +1739,15 @@ public final class YandexT9InputController {
             long downTime = track != null ? track.downTimeMs : gestureDownTimeMs;
             long elapsed = Math.max(0L, eventTimeMs - downTime);
             appendSwipePoint(x, y, elapsed, pointerId);
-            ui.updateSwipeTrail(new ArrayList<>(swipePoints));
+            List<YandexT9ProtoModels.TouchPoint> trailSnapshot = new ArrayList<>(swipePoints);
+            ui.updateSwipeTrail(trailSnapshot);
+            if (pointerId == activePointerId || activePointerId < 0) {
+                GboardKeyLayoutInspector.KeyInfo currentLetter = layout.findLetterKeyAt(x, y);
+                if (currentLetter != null) {
+                    visitedLetterKeys.add(currentLetter);
+                }
+                maybeEnqueueSwipePreview(layout, editor, x, y, eventTimeMs, trailSnapshot);
+            }
             return true;
         }
         if (gestureConsumed) {
@@ -1707,11 +1837,17 @@ public final class YandexT9InputController {
             }
             float swipeThreshold = layout.mostCommonKeyWidth * SWIPE_DISTANCE_KEY_WIDTH_FACTOR;
             if (visitedLetterKeys.size() >= 2 && dist > swipeThreshold) {
-                swiping = true;
+                synchronized (stateLock) {
+                    swiping = true;
+                    swipeGestureGen++;
+                    swipePreviewShown = false;
+                }
                 gestureConsumed = true;
                 ui.dispatchSyntheticCancel(gestureDownTimeMs);
                 appendSwipePoint(x, y, elapsed, pointerId);
-                ui.updateSwipeTrail(new ArrayList<>(swipePoints));
+                List<YandexT9ProtoModels.TouchPoint> trailSnapshot = new ArrayList<>(swipePoints);
+                ui.updateSwipeTrail(trailSnapshot);
+                enqueueSwipePreview(layout, editor, x, y, eventTimeMs, trailSnapshot);
                 return true;
             }
         }
@@ -1747,11 +1883,17 @@ public final class YandexT9InputController {
                     (int) Math.min(Integer.MAX_VALUE, elapsed), pointerId));
             boolean shiftedAtStart = swipeStartedShifted;
             if (isFinalUp) {
-                resetGestureAndTrail(false);
+                // Keep swipePreviewShown=true across ACTION_UP so any early abort in executeSwipe
+                // or subsequent cancel still cleans up the passive preview bar with zero flicker.
+                resetGestureAndTrail(false, false);
             } else {
-                swiping = false;
+                synchronized (stateLock) {
+                    swiping = false;
+                    swipeGestureGen++;
+                }
                 swipePoints.clear();
                 visitedLetterKeys.clear();
+                clearPendingSwipePreview();
                 ui.clearSwipeTrail();
             }
             handleSwipeFinishedAsync(collectedSwipe, shiftedAtStart, layout, editor);
@@ -1901,7 +2043,8 @@ public final class YandexT9InputController {
             if (needsLeadingSpaceBeforeWord(safeTextBeforeCursor(editor, 8))) {
                 editor.commitText(" ", 1);
             }
-            enqueueAcceptedWord(layout.locale, "", prevSwipedToCommit, prevWordForSwipe, true);
+            enqueueAcceptedWord(layout.locale, "", prevSwipedToCommit, prevWordForSwipe,
+                    true, true, true);
         }
 
         String typedNow;
@@ -2013,6 +2156,7 @@ public final class YandexT9InputController {
         String prevWord;
         String pkgName;
         String candidate0;
+        boolean confirmedRawWord;
         long targetWordGen;
         long targetSeq;
 
@@ -2034,6 +2178,7 @@ public final class YandexT9InputController {
             prevWord = lastPrevWord;
             pkgName = activeEditorField != null ? activeEditorField.packageName : "";
             candidate0 = resolveAutocorrectCandidateLocked();
+            confirmedRawWord = isConfirmedSuggestionInLastResultLocked(rawWord);
         }
 
         String stockCenter = ui.getNativeCenterCandidateText();
@@ -2041,6 +2186,7 @@ public final class YandexT9InputController {
         boolean stockWouldMutate = (stockCenter != null && !stockCenter.isEmpty()
                 && !stockCenter.equalsIgnoreCase(rawWord));
         String committed = yandexAutocorrects ? candidate0 : rawWord;
+        boolean fromEngineSuggestion = yandexAutocorrects || wasSwipe;
 
         long sessionGen;
         long nextWordGen;
@@ -2064,7 +2210,8 @@ public final class YandexT9InputController {
 
         if (!yandexAutocorrects && !stockWouldMutate) {
             // Native Space pass-through: ZERO ACTION_CANCEL, ZERO Binder IPC on UI thread!
-            enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe);
+            enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe,
+                    fromEngineSuggestion, confirmedRawWord);
             enqueuePostCommit(sessionGen, nextWordGen, layout.locale, pkgName, editor,
                     true, true, true, null, null);
             return false;
@@ -2076,12 +2223,15 @@ public final class YandexT9InputController {
             AutocorrectCommitOutcome outcome =
                     applyAutocorrectOrPreserveWord(editor, rawWord, committed, " ");
             if (outcome.replaced) {
-                if (!outcome.originalWord.equals(rawWord)) {
+                committed = outcome.committedWord;
+                if (!outcome.originalWord.equals(rawWord)
+                        || !outcome.committedWord.equals(candidate0)) {
                     synchronized (stateLock) {
                         if (lastAutocorrection != null
-                                && committed.equals(lastAutocorrection.committedWord)) {
+                                && candidate0.equals(lastAutocorrection.committedWord)) {
                             lastAutocorrection = new AutocorrectionUndo(
-                                    outcome.originalWord, committed, " ", committed.length() + 1);
+                                    outcome.originalWord, outcome.committedWord, " ",
+                                    outcome.committedWord.length() + 1);
                         }
                     }
                 }
@@ -2090,13 +2240,16 @@ public final class YandexT9InputController {
                     lastAutocorrection = null;
                 }
                 committed = outcome.originalWord;
+                fromEngineSuggestion = false;
             }
         } else {
             // Preserve correctly spelled word in place without delete+rewrite!
             commitDelimiterPreservingWord(editor, " ");
         }
 
-        enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe);
+        boolean confirmedCommitted = confirmedRawWord && committed.equalsIgnoreCase(rawWord);
+        enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe,
+                fromEngineSuggestion, confirmedCommitted);
         enqueuePostCommit(sessionGen, nextWordGen, layout.locale, pkgName, editor,
                 true, true, false, null, null);
         return true;
@@ -2136,6 +2289,7 @@ public final class YandexT9InputController {
                         clearNextWordBarStateLocked();
                         composingWord.setLength(0);
                         composingWord.append(undo.rawWord);
+                        composingAfterSuffix = "";
                         composingTapPoints.clear();
                         composingWasSwipe = false;
                         editorPrefixAttached = !undo.rawWord.isEmpty();
@@ -2258,6 +2412,8 @@ public final class YandexT9InputController {
         }
 
         // Ordinary composing Backspace: sync bridge BEFORE returning false to Gboard!
+        // Keep needContextRefresh=false so the worker reuses cached ContextWindow + afterSuffix
+        // without racing Gboard's async Backspace deletion in the host editor.
         ui.onComposingWordUpdatedOnUiThread(remaining);
         if (remaining.isEmpty()) {
             enqueuePostCommit(sessionGen, currentWordGen, layout.locale, pkgName, editor,
@@ -2279,9 +2435,11 @@ public final class YandexT9InputController {
             GboardKeyLayoutInspector.LayoutSnapshot layout, TextEditorPort editor,
             long cancelDownTime) {
         String rawWord = "";
+        boolean wasSwipe = false;
         String prevWord = "";
         String pkgName = "";
         String candidate0 = null;
+        boolean confirmedRawWord = false;
         boolean hasComposing;
         boolean checkAutoSpace = false;
 
@@ -2293,9 +2451,11 @@ public final class YandexT9InputController {
             }
             if (hasComposing) {
                 rawWord = composingWord.toString();
+                wasSwipe = composingWasSwipe;
                 prevWord = lastPrevWord;
                 pkgName = activeEditorField != null ? activeEditorField.packageName : "";
                 candidate0 = resolveAutocorrectCandidateLocked();
+                confirmedRawWord = isConfirmedSuggestionInLastResultLocked(rawWord);
             } else if (autoInsertedTrailingSpace) {
                 checkAutoSpace = true;
                 pkgName = activeEditorField != null ? activeEditorField.packageName : "";
@@ -2308,6 +2468,7 @@ public final class YandexT9InputController {
             boolean stockWouldMutate = (stockCenter != null && !stockCenter.isEmpty()
                     && !stockCenter.equalsIgnoreCase(rawWord));
             String committed = yandexAutocorrects ? candidate0 : rawWord;
+            boolean fromEngineSuggestion = yandexAutocorrects || wasSwipe;
 
             long sessionGen;
             long nextWordGen;
@@ -2332,7 +2493,8 @@ public final class YandexT9InputController {
 
             if (!yandexAutocorrects && !stockWouldMutate) {
                 ui.hideBar();
-                enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, false);
+                enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe,
+                        fromEngineSuggestion, confirmedRawWord);
                 enqueuePostCommit(sessionGen, nextWordGen, layout.locale, pkgName, editor,
                         false, true, false, null, punct);
                 return false;
@@ -2343,13 +2505,15 @@ public final class YandexT9InputController {
                 AutocorrectCommitOutcome outcome =
                         applyAutocorrectOrPreserveWord(editor, rawWord, committed, punct);
                 if (outcome.replaced) {
-                    if (!outcome.originalWord.equals(rawWord)) {
+                    committed = outcome.committedWord;
+                    if (!outcome.originalWord.equals(rawWord)
+                            || !outcome.committedWord.equals(candidate0)) {
                         synchronized (stateLock) {
                             if (lastAutocorrection != null
-                                    && committed.equals(lastAutocorrection.committedWord)) {
+                                    && candidate0.equals(lastAutocorrection.committedWord)) {
                                 lastAutocorrection = new AutocorrectionUndo(
-                                        outcome.originalWord, committed, punct,
-                                        committed.length() + punct.length());
+                                        outcome.originalWord, outcome.committedWord, punct,
+                                        outcome.committedWord.length() + punct.length());
                             }
                         }
                     }
@@ -2358,12 +2522,15 @@ public final class YandexT9InputController {
                         lastAutocorrection = null;
                     }
                     committed = outcome.originalWord;
+                    fromEngineSuggestion = false;
                 }
             } else {
                 // Preserve correctly spelled word in place without delete+rewrite!
                 commitDelimiterPreservingWord(editor, punct);
             }
-            enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, false);
+            boolean confirmedCommitted = confirmedRawWord && committed.equalsIgnoreCase(rawWord);
+            enqueueAcceptedWord(layout.locale, rawWord, committed, prevWord, wasSwipe,
+                    fromEngineSuggestion, confirmedCommitted);
             ui.hideBar();
             enqueuePostCommit(sessionGen, nextWordGen, layout.locale, pkgName, editor,
                     false, true, false, null, null);
@@ -2404,6 +2571,7 @@ public final class YandexT9InputController {
             boolean shiftedAtStart, GboardKeyLayoutInspector.LayoutSnapshot layout,
             TextEditorPort editor) {
         if (points == null || points.size() < 2) {
+            hideOrphanedSwipePreviewIfNeeded();
             return;
         }
 
@@ -2441,8 +2609,11 @@ public final class YandexT9InputController {
             stateLock.notifyAll();
         }
 
-        if (prevComposing != null) {
-            enqueueAcceptedWord(layout.locale, prevComposing, prevComposing, prevWord, prevWasSwipe);
+        // Only learn the previous word automatically on chained swipes; never learn abandoned
+        // partial tap fragments when the user switches mid-word into a swipe gesture.
+        if (prevComposing != null && prevWasSwipe) {
+            enqueueAcceptedWord(layout.locale, prevComposing, prevComposing, prevWord,
+                    true, true, true);
         }
 
         PendingSwipe task = new PendingSwipe(
@@ -2460,6 +2631,7 @@ public final class YandexT9InputController {
                 editor);
         synchronized (queryLock) {
             pendingQuery = null;
+            pendingSwipePreview = null;
             pendingPostCommit = null;
             pendingSwipe = task;
         }
@@ -2546,15 +2718,100 @@ public final class YandexT9InputController {
     }
 
     private void enqueueAcceptedWord(String layoutLocale, String typedWord,
-            String acceptedWord, String prevWord, boolean isSwipe) {
+            String acceptedWord, String prevWord, boolean isSwipe,
+            boolean fromEngineSuggestion, boolean confirmedDictionaryWord) {
         if (engine == null || acceptedWord == null || acceptedWord.trim().isEmpty()) {
             return;
         }
         synchronized (queryLock) {
             pendingAcceptedWords.addLast(new AcceptedWordTask(
-                    layoutLocale, typedWord, acceptedWord, prevWord, isSwipe));
+                    layoutLocale, typedWord, acceptedWord, prevWord, isSwipe,
+                    fromEngineSuggestion, confirmedDictionaryWord));
         }
         scheduleWorkerDrain();
+    }
+
+    private void maybeEnqueueSwipePreview(GboardKeyLayoutInspector.LayoutSnapshot layout,
+            TextEditorPort editor, float x, float y, long eventTimeMs,
+            List<YandexT9ProtoModels.TouchPoint> points) {
+        if (points == null || points.size() < 2) {
+            return;
+        }
+        long dt = eventTimeMs - lastSwipePreviewEnqueueMs;
+        boolean visitedNewKey = visitedLetterKeys.size() > lastSwipePreviewVisitedKeys;
+        long minInterval = visitedNewKey
+                ? SWIPE_PREVIEW_NEW_KEY_MIN_INTERVAL_MS
+                : SWIPE_PREVIEW_MIN_INTERVAL_MS;
+        if (dt >= 0L && dt < minInterval) {
+            return;
+        }
+        float moveDist = (float) Math.hypot(x - lastSwipePreviewX, y - lastSwipePreviewY);
+        float minMove = Math.max(
+                touchSlopPx, layout.mostCommonKeyWidth * SWIPE_PREVIEW_MIN_MOVE_FACTOR);
+        if (!visitedNewKey && moveDist < minMove) {
+            return;
+        }
+        enqueueSwipePreview(layout, editor, x, y, eventTimeMs, points);
+    }
+
+    private void enqueueSwipePreview(GboardKeyLayoutInspector.LayoutSnapshot layout,
+            TextEditorPort editor, float x, float y, long eventTimeMs,
+            List<YandexT9ProtoModels.TouchPoint> points) {
+        if (points == null || points.size() < 2) {
+            return;
+        }
+        lastSwipePreviewEnqueueMs = eventTimeMs;
+        lastSwipePreviewVisitedKeys = visitedLetterKeys.size();
+        lastSwipePreviewX = x;
+        lastSwipePreviewY = y;
+
+        long sessionGen;
+        long gestureGen;
+        boolean fieldCapChars;
+        boolean fieldCapWords;
+        boolean capsLockSnapshot;
+        boolean singleShiftSnapshot;
+        boolean shiftConsumedSnapshot;
+        String pkgName;
+        synchronized (stateLock) {
+            if (!swiping) {
+                return;
+            }
+            sessionGen = sessionGeneration;
+            gestureGen = swipeGestureGen;
+            fieldCapChars = activeEditorField != null && activeEditorField.isCapCharacters();
+            fieldCapWords = activeEditorField != null && activeEditorField.isCapWords();
+            capsLockSnapshot = userCapsLock;
+            singleShiftSnapshot = userSingleShift;
+            shiftConsumedSnapshot = shiftConsumedWhileLayoutShifted;
+            pkgName = activeEditorField != null ? activeEditorField.packageName : "";
+        }
+        PendingSwipePreview previewTask = new PendingSwipePreview(
+                sessionGen,
+                gestureGen,
+                layout.locale,
+                points,
+                swipeStartedShifted,
+                fieldCapChars,
+                fieldCapWords,
+                capsLockSnapshot,
+                singleShiftSnapshot,
+                shiftConsumedSnapshot,
+                pkgName,
+                editor);
+        synchronized (queryLock) {
+            pendingSwipePreview = previewTask;
+        }
+        scheduleWorkerDrain();
+    }
+
+    private void clearPendingSwipePreview() {
+        synchronized (queryLock) {
+            pendingSwipePreview = null;
+            cachedSwipeContext = null;
+            cachedSwipeContextSessionGen = -1L;
+            cachedSwipeContextGestureGen = -1L;
+        }
     }
 
     private void enqueueCoalescingQuery(long sessionGen, long wordGen, long composingSeqNum,
@@ -2630,11 +2887,16 @@ public final class YandexT9InputController {
             pendingLayoutSync = null;
             pendingSwipe = null;
             pendingQuery = null;
+            pendingSwipePreview = null;
             pendingPostCommit = null;
             cachedWordContext = null;
             cachedWordEditorPrefix = "";
+            cachedWordAfterSuffix = "";
             cachedWordContextSessionGen = -1L;
             cachedWordContextWordGen = -1L;
+            cachedSwipeContext = null;
+            cachedSwipeContextSessionGen = -1L;
+            cachedSwipeContextGestureGen = -1L;
         }
     }
 
@@ -2644,6 +2906,7 @@ public final class YandexT9InputController {
             pendingPostCommit = null;
             cachedWordContext = null;
             cachedWordEditorPrefix = "";
+            cachedWordAfterSuffix = "";
             cachedWordContextSessionGen = -1L;
             cachedWordContextWordGen = -1L;
         }
@@ -2679,6 +2942,7 @@ public final class YandexT9InputController {
                 AcceptedWordTask accepted = null;
                 PendingSwipe swipe = null;
                 PendingQuery query = null;
+                PendingSwipePreview swipePreview = null;
                 PendingPostCommit postCommit = null;
 
                 synchronized (queryLock) {
@@ -2695,6 +2959,9 @@ public final class YandexT9InputController {
                     } else if (pendingQuery != null) {
                         query = pendingQuery;
                         pendingQuery = null;
+                    } else if (pendingSwipePreview != null) {
+                        swipePreview = pendingSwipePreview;
+                        pendingSwipePreview = null;
                     } else if (pendingPostCommit != null) {
                         postCommit = pendingPostCommit;
                         pendingPostCommit = null;
@@ -2715,11 +2982,15 @@ public final class YandexT9InputController {
                                 accepted.typedWord,
                                 accepted.acceptedWord,
                                 accepted.prevWord,
-                                accepted.isSwipe);
+                                accepted.isSwipe,
+                                accepted.fromEngineSuggestion,
+                                accepted.confirmedDictionaryWord);
                     } else if (swipe != null) {
                         executeSwipe(swipe);
                     } else if (query != null) {
                         executeWordQuery(query);
+                    } else if (swipePreview != null) {
+                        executeSwipePreview(swipePreview);
                     } else if (postCommit != null) {
                         executePostCommit(postCommit);
                     }
@@ -2815,49 +3086,62 @@ public final class YandexT9InputController {
             ResolvedWordContext resolved = resolveWordContextOnWorker(q);
 
             ContextWindow ctx = resolved.context;
+            String afterSuffix = resolved.afterWordSuffix;
             String effectiveTypedWord = q.typedWord;
             List<YandexT9ProtoModels.TouchPoint> effectiveTapPoints = q.tapPoints;
             int effectiveCapMode = q.capMode;
+            boolean effectiveSuppressAc = q.suppressAutocorrect;
+            String queryWord;
             boolean staleBeforeQuery = false;
             synchronized (stateLock) {
                 if (sessionGeneration != q.sessionGen
                         || wordGeneration != q.wordGen
                         || composingSeq != q.composingSeq) {
                     staleBeforeQuery = true;
-                } else if (!resolved.reconciledFullWord.isEmpty()
-                        && !resolved.reconciledFullWord.equals(q.typedWord)) {
-                    String reconciled = resolved.reconciledFullWord;
-                    effectiveTypedWord = reconciled;
-                    effectiveTapPoints = Collections.emptyList();
-                    int replaceEnd = Math.min(composingWord.length(), q.typedWord.length());
-                    if (composingWord.substring(0, replaceEnd).equals(q.typedWord)) {
-                        composingWord.replace(0, replaceEnd, reconciled);
-                    }
-                    composingTapPoints.clear();
-                    editorPrefixAttached = true;
-                    reverifyPrefixOnNextTap = false;
-                    boolean fieldCapChars = activeEditorField != null
-                            && activeEditorField.isCapCharacters();
-                    effectiveCapMode = computeCapMode(
-                            effectiveTypedWord, userCapsLock || fieldCapChars);
-                } else if (!resolved.editorPrefix.isEmpty() && !q.hadEditorPrefixAttached) {
-                    String prefix = resolved.editorPrefix;
-                    effectiveTypedWord = prefix + q.typedWord;
-                    effectiveTapPoints = Collections.emptyList();
-                    if (!editorPrefixAttached) {
-                        composingWord.insert(0, prefix);
+                    queryWord = effectiveTypedWord;
+                } else {
+                    if (!resolved.reconciledFullWord.isEmpty()
+                            && !resolved.reconciledFullWord.equals(q.typedWord)) {
+                        String reconciled = resolved.reconciledFullWord;
+                        effectiveTypedWord = reconciled;
+                        effectiveTapPoints = Collections.emptyList();
+                        int replaceEnd = Math.min(composingWord.length(), q.typedWord.length());
+                        if (composingWord.substring(0, replaceEnd).equals(q.typedWord)) {
+                            composingWord.replace(0, replaceEnd, reconciled);
+                        }
                         composingTapPoints.clear();
                         editorPrefixAttached = true;
-                    }
-                    if (resolved.shouldReverifyOnNextTap) {
+                        reverifyPrefixOnNextTap = false;
+                    } else if (!resolved.editorPrefix.isEmpty() && !q.hadEditorPrefixAttached) {
+                        String prefix = resolved.editorPrefix;
+                        effectiveTypedWord = prefix + q.typedWord;
+                        effectiveTapPoints = Collections.emptyList();
+                        if (!editorPrefixAttached) {
+                            composingWord.insert(0, prefix);
+                            composingTapPoints.clear();
+                            editorPrefixAttached = true;
+                        }
+                        if (resolved.shouldReverifyOnNextTap) {
+                            reverifyPrefixOnNextTap = true;
+                        }
+                    } else if (resolved.shouldReverifyOnNextTap) {
                         reverifyPrefixOnNextTap = true;
                     }
-                    boolean fieldCapChars = activeEditorField != null
-                            && activeEditorField.isCapCharacters();
-                    effectiveCapMode = computeCapMode(
-                            effectiveTypedWord, userCapsLock || fieldCapChars);
-                } else if (resolved.shouldReverifyOnNextTap) {
-                    reverifyPrefixOnNextTap = true;
+
+                    composingAfterSuffix = afterSuffix;
+                    if (!afterSuffix.isEmpty()) {
+                        queryWord = effectiveTypedWord + afterSuffix;
+                        effectiveTapPoints = Collections.emptyList();
+                        effectiveSuppressAc = true;
+                    } else {
+                        queryWord = effectiveTypedWord;
+                    }
+                    if (!queryWord.equals(q.typedWord)) {
+                        boolean fieldCapChars = activeEditorField != null
+                                && activeEditorField.isCapCharacters();
+                        effectiveCapMode = computeCapMode(
+                                queryWord, userCapsLock || fieldCapChars);
+                    }
                 }
             }
             if (staleBeforeQuery) {
@@ -2867,7 +3151,7 @@ public final class YandexT9InputController {
 
             YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                     q.locale,
-                    effectiveTypedWord,
+                    queryWord,
                     effectiveTapPoints,
                     ctx.prevWords,
                     ctx.startOfSentence,
@@ -2875,7 +3159,7 @@ public final class YandexT9InputController {
                     q.packageName,
                     false,
                     effectiveCapMode,
-                    q.suppressAutocorrect);
+                    effectiveSuppressAc);
 
             boolean applied = false;
             boolean willAutocorrect = false;
@@ -2887,6 +3171,7 @@ public final class YandexT9InputController {
                     lastResultComposingSeq = q.composingSeq;
                     lastPrevWord = ctx.lastPrevWord();
                     lastBarLocale = q.locale != null ? q.locale : "";
+                    swipePreviewShown = false;
                     willAutocorrect = resolveAutocorrectCandidateLocked() != null;
                     if (q.composingSeq > completedComposingSeq) {
                         completedComposingSeq = q.composingSeq;
@@ -2904,7 +3189,7 @@ public final class YandexT9InputController {
                 ui.hideBar();
             } else {
                 ui.showCandidates(
-                        result.suggestions, effectiveTypedWord, willAutocorrect, null, null);
+                        result.suggestions, queryWord, willAutocorrect, null, null);
             }
         } finally {
             if (!completed) {
@@ -2926,11 +3211,14 @@ public final class YandexT9InputController {
                         && cachedWordContextSessionGen == q.sessionGen
                         && cachedWordContextWordGen == q.wordGen) {
                     return new ResolvedWordContext(
-                            cachedWordContext, cachedWordEditorPrefix, "", false);
+                            cachedWordContext, cachedWordEditorPrefix, "", false,
+                            cachedWordAfterSuffix);
                 }
             }
         }
         CharSequence before = safeTextBeforeCursor(q.editor, CONTEXT_LOOKBACK_CHARS);
+        String afterWord = extractLeadingWordToken(
+                safeTextAfterCursor(q.editor, AFTER_CURSOR_LOOKAHEAD_CHARS));
         String liveTrailingWord = extractTrailingWordToken(before);
 
         if (q.isSecondTapPrefixReverify) {
@@ -2942,8 +3230,9 @@ public final class YandexT9InputController {
                 cachedWordContextWordGen = q.wordGen;
                 cachedWordContext = ctx;
                 cachedWordEditorPrefix = "";
+                cachedWordAfterSuffix = afterWord;
             }
-            return new ResolvedWordContext(ctx, "", reconciled, false);
+            return new ResolvedWordContext(ctx, "", reconciled, false, afterWord);
         }
 
         String discoveredPrefix = "";
@@ -2971,37 +3260,136 @@ public final class YandexT9InputController {
             cachedWordContextWordGen = q.wordGen;
             cachedWordContext = ctx;
             cachedWordEditorPrefix = discoveredPrefix;
+            cachedWordAfterSuffix = afterWord;
         }
-        return new ResolvedWordContext(ctx, discoveredPrefix, "", shouldReverify);
+        return new ResolvedWordContext(ctx, discoveredPrefix, "", shouldReverify, afterWord);
+    }
+
+    private static int resolveSwipeCapMode(boolean shiftedAtStart, boolean fieldCapChars,
+            boolean fieldCapWords, boolean userCapsLockSnapshot,
+            boolean userSingleShiftSnapshot, boolean shiftConsumedSnapshot,
+            boolean startOfSentence) {
+        if (!shiftedAtStart) {
+            return fieldCapChars ? CAP_MODE_ALL_CAPS : CAP_MODE_LOWER;
+        }
+        if (userCapsLockSnapshot || fieldCapChars) {
+            return CAP_MODE_ALL_CAPS;
+        }
+        if (userSingleShiftSnapshot || !shiftConsumedSnapshot
+                || startOfSentence || fieldCapWords) {
+            return CAP_MODE_FIRST_UPPER;
+        }
+        return CAP_MODE_LOWER;
+    }
+
+    private static boolean shouldConsumeSingleShiftOnSwipe(boolean shiftedAtStart,
+            boolean fieldCapChars, boolean fieldCapWords, boolean userCapsLockSnapshot,
+            boolean userSingleShiftSnapshot, boolean shiftConsumedSnapshot,
+            boolean startOfSentence) {
+        if (!shiftedAtStart || userCapsLockSnapshot || fieldCapChars) {
+            return false;
+        }
+        return userSingleShiftSnapshot || !shiftConsumedSnapshot
+                || startOfSentence || fieldCapWords;
+    }
+
+    private boolean isSwipePreviewStale(PendingSwipePreview p) {
+        synchronized (stateLock) {
+            return sessionGeneration != p.sessionGen
+                    || swipeGestureGen != p.swipeGestureGen
+                    || !swiping;
+        }
+    }
+
+    private void executeSwipePreview(PendingSwipePreview p) {
+        if (engine == null || isSwipePreviewStale(p)) {
+            return;
+        }
+        if (!engine.isLocaleReadyFast(p.locale)) {
+            return;
+        }
+
+        ContextWindow ctx;
+        synchronized (queryLock) {
+            if (cachedSwipeContext != null
+                    && cachedSwipeContextSessionGen == p.sessionGen
+                    && cachedSwipeContextGestureGen == p.swipeGestureGen) {
+                ctx = cachedSwipeContext;
+            } else {
+                ctx = null;
+            }
+        }
+        if (ctx == null) {
+            CharSequence beforeCursor = safeTextBeforeCursor(p.editor, CONTEXT_LOOKBACK_CHARS);
+            ctx = extractContext(beforeCursor, "");
+            synchronized (queryLock) {
+                cachedSwipeContextSessionGen = p.sessionGen;
+                cachedSwipeContextGestureGen = p.swipeGestureGen;
+                cachedSwipeContext = ctx;
+            }
+        }
+
+        int swipeCapMode = resolveSwipeCapMode(
+                p.shiftedAtStart,
+                p.fieldCapChars,
+                p.fieldCapWords,
+                p.userCapsLockSnapshot,
+                p.userSingleShiftSnapshot,
+                p.shiftConsumedSnapshot,
+                ctx.startOfSentence);
+
+        YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
+                p.locale, "", p.points, ctx.prevWords, ctx.startOfSentence,
+                ctx.fullContext, p.packageName, true, swipeCapMode, false);
+
+        List<YandexT9ProtoModels.SuggestionItem> displaySuggestions =
+                result.suggestions.isEmpty()
+                        ? Collections.<YandexT9ProtoModels.SuggestionItem>emptyList()
+                        : applyCapModeToSuggestions(result.suggestions, swipeCapMode);
+
+        if (displaySuggestions == null || displaySuggestions.isEmpty()) {
+            return;
+        }
+        synchronized (stateLock) {
+            if (sessionGeneration != p.sessionGen
+                    || swipeGestureGen != p.swipeGestureGen
+                    || !swiping) {
+                return;
+            }
+            swipePreviewShown = true;
+        }
+        ui.showSwipePreview(displaySuggestions);
     }
 
     private void executeSwipe(final PendingSwipe s) {
         if (engine == null || isWordStale(s.sessionGen, s.wordGen)) {
+            hideOrphanedSwipePreviewIfNeeded();
             return;
         }
         if (!engine.isLocaleReadyFast(s.locale)) {
+            hideOrphanedSwipePreviewIfNeeded();
             return;
         }
 
         final CharSequence beforeCursor = safeTextBeforeCursor(s.editor, CONTEXT_LOOKBACK_CHARS);
         final ContextWindow ctx = extractContext(beforeCursor, "");
 
-        final int swipeCapMode;
-        final boolean consumeSingleShift;
-        if (!s.shiftedAtStart) {
-            swipeCapMode = s.fieldCapChars ? CAP_MODE_ALL_CAPS : CAP_MODE_LOWER;
-            consumeSingleShift = false;
-        } else if (s.userCapsLockSnapshot || s.fieldCapChars) {
-            swipeCapMode = CAP_MODE_ALL_CAPS;
-            consumeSingleShift = false;
-        } else if (s.userSingleShiftSnapshot || !s.shiftConsumedSnapshot
-                || ctx.startOfSentence || s.fieldCapWords) {
-            swipeCapMode = CAP_MODE_FIRST_UPPER;
-            consumeSingleShift = true;
-        } else {
-            swipeCapMode = CAP_MODE_LOWER;
-            consumeSingleShift = false;
-        }
+        final int swipeCapMode = resolveSwipeCapMode(
+                s.shiftedAtStart,
+                s.fieldCapChars,
+                s.fieldCapWords,
+                s.userCapsLockSnapshot,
+                s.userSingleShiftSnapshot,
+                s.shiftConsumedSnapshot,
+                ctx.startOfSentence);
+        final boolean consumeSingleShift = shouldConsumeSingleShiftOnSwipe(
+                s.shiftedAtStart,
+                s.fieldCapChars,
+                s.fieldCapWords,
+                s.userCapsLockSnapshot,
+                s.userSingleShiftSnapshot,
+                s.shiftConsumedSnapshot,
+                ctx.startOfSentence);
 
         YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                 s.locale, "", s.points, ctx.prevWords, ctx.startOfSentence,
@@ -3024,20 +3412,34 @@ public final class YandexT9InputController {
         ui.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                boolean staleBeforeCommit = false;
+                boolean hideOrphanedPreview = false;
                 synchronized (stateLock) {
                     if (sessionGeneration != s.sessionGen || wordGeneration != s.wordGen) {
-                        return;
-                    }
-                    if (consumeSingleShift) {
+                        staleBeforeCommit = true;
+                        if (swipePreviewShown && !swiping) {
+                            swipePreviewShown = false;
+                            hideOrphanedPreview = true;
+                        }
+                    } else if (consumeSingleShift) {
                         userSingleShift = false;
                         shiftConsumedWhileLayoutShifted = true;
                     }
+                }
+                if (staleBeforeCommit) {
+                    if (hideOrphanedPreview) {
+                        ui.hideBar();
+                    }
+                    return;
                 }
 
                 if (displaySuggestions == null || displaySuggestions.isEmpty()
                         || displaySuggestions.get(0) == null
                         || displaySuggestions.get(0).text == null
                         || displaySuggestions.get(0).text.isEmpty()) {
+                    synchronized (stateLock) {
+                        swipePreviewShown = false;
+                    }
                     ui.hideBar();
                     return;
                 }
@@ -3047,38 +3449,71 @@ public final class YandexT9InputController {
                     lastComposingEditMonotonicMs = monotonicClock.nowMs();
                 }
 
-                CharSequence liveBefore = safeTextBeforeCursor(s.editor, 8);
+                String liveBefore = safeTextBeforeCursor(
+                        s.editor, AFTER_CURSOR_LOOKAHEAD_CHARS).toString();
+                boolean addLeadingSpace = needsLeadingSpaceBeforeWord(liveBefore);
+                String contextBeforeSwipe = addLeadingSpace ? (liveBefore + " ") : liveBefore;
+                String committedSwipeWord = deduplicatePrecedingWordOverlap(
+                        contextBeforeSwipe, topWord);
                 s.editor.beginBatchEdit();
                 try {
                     s.editor.finishComposingText();
-                    if (needsLeadingSpaceBeforeWord(liveBefore)) {
+                    if (addLeadingSpace) {
                         s.editor.commitText(" ", 1);
                     }
-                    s.editor.commitText(topWord, 1);
+                    s.editor.commitText(committedSwipeWord, 1);
                 } finally {
                     s.editor.endBatchEdit();
                 }
 
+                boolean staleAfterCommit = false;
+                boolean hideOrphanedAfterCommit = false;
                 synchronized (stateLock) {
                     if (sessionGeneration != s.sessionGen || wordGeneration != s.wordGen) {
-                        return;
+                        staleAfterCommit = true;
+                        if (swipePreviewShown && !swiping) {
+                            swipePreviewShown = false;
+                            hideOrphanedAfterCommit = true;
+                        }
+                    } else {
+                        composingWord.setLength(0);
+                        composingWord.append(committedSwipeWord);
+                        composingAfterSuffix = "";
+                        composingTapPoints.clear();
+                        composingWasSwipe = true;
+                        mayHaveUntrackedEditorPrefix = false;
+                        suppressAutocorrectForCurrentWord = false;
+                        swipePreviewShown = false;
+                        lastResult = displayResult;
+                        lastPrevWord = ctx.lastPrevWord();
+                        lastBarLocale = s.locale != null ? s.locale : "";
+                        lastComposingEditMonotonicMs = monotonicClock.nowMs();
+                        completedComposingSeq = composingSeq;
+                        stateLock.notifyAll();
                     }
-                    composingWord.setLength(0);
-                    composingWord.append(topWord);
-                    composingTapPoints.clear();
-                    composingWasSwipe = true;
-                    mayHaveUntrackedEditorPrefix = false;
-                    suppressAutocorrectForCurrentWord = false;
-                    lastResult = displayResult;
-                    lastPrevWord = ctx.lastPrevWord();
-                    lastBarLocale = s.locale != null ? s.locale : "";
-                    lastComposingEditMonotonicMs = monotonicClock.nowMs();
-                    completedComposingSeq = composingSeq;
-                    stateLock.notifyAll();
                 }
-                ui.showCandidates(displaySuggestions, topWord, false, null, null);
+                if (staleAfterCommit) {
+                    if (hideOrphanedAfterCommit) {
+                        ui.hideBar();
+                    }
+                    return;
+                }
+                ui.showCandidates(displaySuggestions, committedSwipeWord, false, null, null);
             }
         });
+    }
+
+    private void hideOrphanedSwipePreviewIfNeeded() {
+        boolean shouldHide = false;
+        synchronized (stateLock) {
+            if (swipePreviewShown && !swiping) {
+                swipePreviewShown = false;
+                shouldHide = true;
+            }
+        }
+        if (shouldHide) {
+            ui.hideBar();
+        }
     }
 
     private void executePostCommit(PendingPostCommit pc) {
@@ -3250,6 +3685,14 @@ public final class YandexT9InputController {
                 editor, Math.max(CONTEXT_LOOKBACK_CHARS, rawWord.length() + 16)).toString();
         String liveWord = extractTrailingWordToken(before);
 
+        // Mid-word safety: never autocorrect half a word when cursor sits inside an existing word.
+        String afterWord = extractLeadingWordToken(
+                safeTextAfterCursor(editor, AFTER_CURSOR_LOOKAHEAD_CHARS));
+        if (!afterWord.isEmpty()) {
+            commitDelimiterPreservingWord(editor, delimiter);
+            return AutocorrectCommitOutcome.preserved(liveWord.isEmpty() ? rawWord : liveWord);
+        }
+
         // Invariant 1: Editor already has the exact replacement word -> never delete+rewrite!
         if (!liveWord.isEmpty() && liveWord.equals(replacementWord)) {
             commitDelimiterPreservingWord(editor, delimiter);
@@ -3283,7 +3726,10 @@ public final class YandexT9InputController {
             commitDelimiterPreservingWord(editor, delimiter);
             return AutocorrectCommitOutcome.preserved(rawWord);
         }
-        if (targetToDelete.equals(replacementWord)) {
+        String beforeTarget = before.substring(0, before.length() - targetToDelete.length());
+        String effectiveReplacement = deduplicatePrecedingWordOverlap(beforeTarget, replacementWord);
+        if (effectiveReplacement == null || effectiveReplacement.isEmpty()
+                || targetToDelete.equals(effectiveReplacement)) {
             commitDelimiterPreservingWord(editor, delimiter);
             return AutocorrectCommitOutcome.preserved(targetToDelete);
         }
@@ -3297,11 +3743,91 @@ public final class YandexT9InputController {
                 }
                 return AutocorrectCommitOutcome.preserved(targetToDelete);
             }
-            editor.commitText(replacementWord + (delimiter != null ? delimiter : ""), 1);
-            return AutocorrectCommitOutcome.replaced(targetToDelete);
+            editor.commitText(effectiveReplacement + (delimiter != null ? delimiter : ""), 1);
+            return AutocorrectCommitOutcome.replaced(targetToDelete, effectiveReplacement);
         } finally {
             editor.endBatchEdit();
         }
+    }
+
+    static String extractLeadingWordToken(CharSequence textAfterCursor) {
+        if (textAfterCursor == null || textAfterCursor.length() == 0) {
+            return "";
+        }
+        String text = textAfterCursor.toString();
+        int end = 0;
+        boolean sawLetterOrDigit = false;
+        while (end < text.length()) {
+            int cp = text.codePointAt(end);
+            if (!isWordTokenCodePoint(cp)) {
+                break;
+            }
+            if (Character.isLetterOrDigit(cp)) {
+                sawLetterOrDigit = true;
+            }
+            end += Character.charCount(cp);
+        }
+        if (!sawLetterOrDigit || end <= 0) {
+            return "";
+        }
+        // Trim trailing non-letter/digit chars (e.g. "вет-" before space) while preserving leading
+        // interior joiners ("-то" in "кто|-то", "'t" in "don|'t").
+        while (end > 0) {
+            int cp = text.codePointBefore(end);
+            if (Character.isLetterOrDigit(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
+        }
+        return end > 0 ? text.substring(0, end) : "";
+    }
+
+    static boolean needsTrailingSpaceBefore(CharSequence textAfterWord) {
+        if (textAfterWord == null || textAfterWord.length() == 0) {
+            return true;
+        }
+        int cp = Character.codePointAt(textAfterWord, 0);
+        if (Character.isWhitespace(cp)) {
+            return false;
+        }
+        return cp != '.' && cp != ',' && cp != '!' && cp != '?' && cp != ':' && cp != ';'
+                && cp != ')' && cp != ']' && cp != '}' && cp != '\u00bb' && cp != '\u2026';
+    }
+
+    /**
+     * Guards against multi-word suggestions duplicating the immediately preceding word before the
+     * active target (e.g. {@code "баг "} + {@code "баг рунета"} -> {@code "рунета"}). Single-word
+     * suggestions are returned untouched so intentional repeats ({@code "да да"}) still work.
+     */
+    static String deduplicatePrecedingWordOverlap(String textBeforeTarget, String candidate) {
+        if (textBeforeTarget == null || textBeforeTarget.isEmpty()
+                || candidate == null || candidate.isEmpty()) {
+            return candidate;
+        }
+        String trimmedCand = candidate.trim();
+        int splitIdx = -1;
+        for (int i = 0; i < trimmedCand.length(); i++) {
+            if (Character.isWhitespace(trimmedCand.charAt(i))) {
+                splitIdx = i;
+                break;
+            }
+        }
+        if (splitIdx <= 0) {
+            return candidate;
+        }
+        if (!Character.isWhitespace(textBeforeTarget.charAt(textBeforeTarget.length() - 1))) {
+            return candidate;
+        }
+        String firstToken = trimmedCand.substring(0, splitIdx);
+        String remainder = trimmedCand.substring(splitIdx).trim();
+        if (remainder.isEmpty()) {
+            return candidate;
+        }
+        String prevWord = extractTrailingWordToken(rtrim(textBeforeTarget));
+        if (!prevWord.isEmpty() && prevWord.equalsIgnoreCase(firstToken)) {
+            return remainder;
+        }
+        return candidate;
     }
 
     static String extractTrailingWordToken(CharSequence textBeforeCursor) {
@@ -3483,6 +4009,7 @@ public final class YandexT9InputController {
 
     private String resolveAutocorrectCandidateLocked() {
         if (composingWord.length() == 0
+                || !composingAfterSuffix.isEmpty()
                 || composingWasSwipe
                 || suppressAutocorrectForCurrentWord
                 || lastResultComposingSeq != composingSeq
@@ -3496,10 +4023,42 @@ public final class YandexT9InputController {
         if (top == null || top.text == null || top.text.isEmpty()) {
             return null;
         }
-        if (composingWord.toString().equals(top.text)) {
+        String effectiveTop = !lastPrevWord.isEmpty()
+                ? deduplicatePrecedingWordOverlap(lastPrevWord + " ", top.text)
+                : top.text;
+        if (effectiveTop == null || effectiveTop.isEmpty()
+                || composingWord.toString().equals(effectiveTop)) {
             return null;
         }
-        return top.text;
+        return effectiveTop;
+    }
+
+    private boolean isConfirmedSuggestionInLastResultLocked(String word) {
+        if (word == null || word.isEmpty() || lastResult == null || lastResult.suggestions.isEmpty()) {
+            return false;
+        }
+        if (composingWord.length() > 0 && lastResultComposingSeq != composingSeq) {
+            return false;
+        }
+        for (int i = 0; i < lastResult.suggestions.size(); i++) {
+            YandexT9ProtoModels.SuggestionItem item = lastResult.suggestions.get(i);
+            if (item == null || item.text == null || item.text.isEmpty()) {
+                continue;
+            }
+            if (item.text.equalsIgnoreCase(word)
+                    && (!item.additionalForms.isEmpty()
+                            || item.typeFlags != 0
+                            || (item.tag != null && !item.tag.isEmpty()))) {
+                return true;
+            }
+            for (int f = 0; f < item.additionalForms.size(); f++) {
+                String form = item.additionalForms.get(f);
+                if (form != null && form.equalsIgnoreCase(word)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void finalizeComposingBeforeStockControlKey(TextEditorPort editor) {
@@ -3614,22 +4173,44 @@ public final class YandexT9InputController {
     }
 
     private void resetGestureAndTrail(boolean clearLayoutCache) {
+        resetGestureAndTrail(clearLayoutCache, true);
+    }
+
+    private void resetGestureAndTrail(boolean clearLayoutCache, boolean hideSwipePreview) {
         boolean hadSwipeTrail;
+        boolean hadSwipePreview;
         synchronized (stateLock) {
             hadSwipeTrail = swiping;
-            resetGestureStateLocked(clearLayoutCache);
+            hadSwipePreview = swipePreviewShown;
+            resetGestureStateLocked(clearLayoutCache, hideSwipePreview);
         }
+        clearPendingSwipePreview();
         if (hadSwipeTrail) {
             ui.clearSwipeTrail();
+        }
+        if (hideSwipePreview && hadSwipePreview) {
+            ui.hideBar();
         }
     }
 
     private void resetGestureStateLocked(boolean clearLayoutCache) {
+        resetGestureStateLocked(clearLayoutCache, true);
+    }
+
+    private void resetGestureStateLocked(boolean clearLayoutCache, boolean clearSwipePreviewFlag) {
         gestureActive = false;
         activePointerId = -1;
         gestureConsumed = false;
         swiping = false;
         swipeStartedShifted = false;
+        swipeGestureGen++;
+        if (clearSwipePreviewFlag) {
+            swipePreviewShown = false;
+        }
+        lastSwipePreviewEnqueueMs = 0L;
+        lastSwipePreviewVisitedKeys = 0;
+        lastSwipePreviewX = 0f;
+        lastSwipePreviewY = 0f;
         activePointers.clear();
         swipePoints.clear();
         visitedLetterKeys.clear();
@@ -3659,13 +4240,77 @@ public final class YandexT9InputController {
     }
 
     private void recordAcceptedWordRouted(String layoutLocale, String typedWord,
-            String acceptedWord, String prevWord, boolean isSwipe) {
-        if (engine == null || acceptedWord == null || acceptedWord.trim().isEmpty()) {
+            String acceptedWord, String prevWord, boolean isSwipe,
+            boolean fromEngineSuggestion, boolean confirmedDictionaryWord) {
+        if (engine == null || acceptedWord == null) {
             return;
         }
-        String targetLocale = resolvePersonalDictLocale(layoutLocale, acceptedWord);
+        String trimmedAccepted = acceptedWord.trim();
+        if (trimmedAccepted.isEmpty()) {
+            return;
+        }
+        String trimmedTyped = typedWord != null ? typedWord.trim() : "";
+        String targetLocale = resolvePersonalDictLocale(layoutLocale, trimmedAccepted);
         String routedPrev = targetLocale.equals(layoutLocale) ? prevWord : "";
-        engine.recordAcceptedWord(targetLocale, typedWord, acceptedWord, routedPrev, isSwipe);
+
+        if (fromEngineSuggestion
+                && (isSwipe || !trimmedAccepted.equalsIgnoreCase(trimmedTyped))) {
+            engine.recordAcceptedWord(targetLocale, typedWord, trimmedAccepted, routedPrev, isSwipe);
+            return;
+        }
+        if (!isEligiblePersonalDictWord(trimmedAccepted)) {
+            return;
+        }
+        if (confirmedDictionaryWord || engine.isKnownDictionaryWord(targetLocale, trimmedAccepted)) {
+            engine.recordAcceptedWord(targetLocale, typedWord, trimmedAccepted, routedPrev, isSwipe);
+            return;
+        }
+        // OOV word (likely a one-off typo like "прмвет" / "Багтрунета"): require repeated
+        // deliberate usage in-session before admitting it to the personal dictionary.
+        long clearEpoch = engine.getPersonalDictClearEpoch();
+        String key = targetLocale + '\0' + trimmedAccepted.toLowerCase(java.util.Locale.ROOT);
+        int seenCount;
+        synchronized (oovSeenCounts) {
+            if (clearEpoch != lastObservedClearEpoch) {
+                oovSeenCounts.clear();
+                lastObservedClearEpoch = clearEpoch;
+            }
+            Integer prev = oovSeenCounts.get(key);
+            seenCount = (prev != null ? prev.intValue() : 0) + 1;
+            if (seenCount >= OOV_LEARN_MIN_OCCURRENCES) {
+                oovSeenCounts.remove(key);
+            } else {
+                oovSeenCounts.put(key, Integer.valueOf(seenCount));
+            }
+        }
+        if (seenCount >= OOV_LEARN_MIN_OCCURRENCES) {
+            engine.recordAcceptedWord(targetLocale, typedWord, trimmedAccepted, routedPrev, isSwipe);
+        }
+    }
+
+    static boolean isEligiblePersonalDictWord(String word) {
+        if (word == null) {
+            return false;
+        }
+        int len = word.length();
+        if (len < 2 || len > MAX_LEARNED_WORD_LENGTH) {
+            return false;
+        }
+        int letterCount = 0;
+        for (int i = 0; i < len; ) {
+            int cp = word.codePointAt(i);
+            int step = Character.charCount(cp);
+            if (Character.isLetter(cp)) {
+                letterCount++;
+            } else if ((cp == '-' || cp == '\'' || cp == '\u2019')
+                    && i > 0 && (i + step) < len) {
+                // Interior hyphen or apostrophe only.
+            } else {
+                return false;
+            }
+            i += step;
+        }
+        return letterCount >= 2;
     }
 
     static String resolvePersonalDictLocale(String activeLocale, String word) {
@@ -3735,6 +4380,7 @@ public final class YandexT9InputController {
 
     private void resetComposingStateLocked() {
         composingWord.setLength(0);
+        composingAfterSuffix = "";
         composingTapPoints.clear();
         composingWasSwipe = false;
         editorPrefixAttached = false;
@@ -3851,6 +4497,19 @@ public final class YandexT9InputController {
             return seq != null ? seq : "";
         } catch (Throwable t) {
             YandexT9Diagnostics.recordError("editor.getTextBeforeCursor", t);
+            return "";
+        }
+    }
+
+    private static CharSequence safeTextAfterCursor(TextEditorPort editor, int maxChars) {
+        if (editor == null || maxChars <= 0) {
+            return "";
+        }
+        try {
+            CharSequence seq = editor.getTextAfterCursor(maxChars);
+            return seq != null ? seq : "";
+        } catch (Throwable t) {
+            YandexT9Diagnostics.recordError("editor.getTextAfterCursor", t);
             return "";
         }
     }
@@ -4016,6 +4675,16 @@ public final class YandexT9InputController {
             }
 
             @Override
+            public boolean isKnownDictionaryWord(String locale, String word) {
+                return engine != null && engine.isKnownDictionaryWord(locale, word);
+            }
+
+            @Override
+            public long getPersonalDictClearEpoch() {
+                return engine != null ? engine.getPersonalDictClearEpoch() : 0L;
+            }
+
+            @Override
             public void recordAcceptedWord(String locale, String typedWord, String acceptedWord,
                     String prevWord, boolean isSwipe) {
                 if (engine != null) {
@@ -4110,6 +4779,11 @@ public final class YandexT9InputController {
             @Override
             public CharSequence getTextBeforeCursor(int n) {
                 return ic.getTextBeforeCursor(n, 0);
+            }
+
+            @Override
+            public CharSequence getTextAfterCursor(int n) {
+                return ic.getTextAfterCursor(n, 0);
             }
 
             @Override

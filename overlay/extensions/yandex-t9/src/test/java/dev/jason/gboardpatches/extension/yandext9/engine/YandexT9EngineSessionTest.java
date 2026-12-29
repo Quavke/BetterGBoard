@@ -2564,6 +2564,87 @@ public class YandexT9EngineSessionTest {
                 bothOkOps.releasedProximityHandles.size());
     }
 
+    @Test
+    public void isKnownDictionaryWordMultiWordSplitRecordingAndClearPersonalDictionaries()
+            throws Exception {
+        TestFixture fixture = createFixture(true, false, false);
+        FakeNativeOps ops = fixture.ops;
+        YandexT9Engine engine = fixture.engine;
+        assertTrue(engine.ensureLoadedForLocale("ru"));
+
+        // 1. isKnownDictionaryWord: len>=3 uses cached duplicate-last-char probe.
+        ops.routedResponses.put("ru:приветт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                        true, null, false)));
+        ops.routedResponses.put("ru:прмветт", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                        true, null, false)));
+        ops.routedResponses.put("ru:да", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("да", 1, "main", null)),
+                        false, null, false)));
+        ops.routedResponses.put("ru:ыы", YandexT9ProtoModels.encodeGetSuggestionsResult(
+                new YandexT9ProtoModels.SuggestionsResult(
+                        Collections.singletonList(
+                                new YandexT9ProtoModels.SuggestionItem("ыы", 0, "", null)),
+                        false, null, false)));
+
+        assertTrue(engine.isKnownDictionaryWord("ru", "Привет"));
+        int callsAfterFirstProbe = ops.suggestionsCalls;
+        assertTrue("Second check must hit duplicateCharProbeCache with 0 native calls",
+                engine.isKnownDictionaryWord("ru", "привет"));
+        assertEquals(callsAfterFirstProbe, ops.suggestionsCalls);
+
+        assertFalse("OOV typo 'прмвет' must fail membership probe",
+                engine.isKnownDictionaryWord("ru", "прмвет"));
+        assertTrue("Short 2-char word with metadata must be recognized",
+                engine.isKnownDictionaryWord("ru", "да"));
+        assertFalse("Short 2-char bare OOV echo must be rejected",
+                engine.isKnownDictionaryWord("ru", "ыы"));
+        int callsBeforeInvalid = ops.suggestionsCalls;
+        assertFalse(engine.isKnownDictionaryWord("ru", "баг рунета"));
+        assertFalse(engine.isKnownDictionaryWord("ru", "1234"));
+        assertFalse(engine.isKnownDictionaryWord("ru", ""));
+        assertEquals("Invalid non-word tokens must be rejected without native calls",
+                callsBeforeInvalid, ops.suggestionsCalls);
+
+        // 2. recordAcceptedWord splits multi-word phrases into sequential tokens and filters out
+        //    non-word / emoji tokens instead of storing a space-containing unigram in personal_ru.dict!
+        engine.recordAcceptedWord("ru", "багрунета", "баг рунета", "это", false);
+        assertEquals(2, ops.personalPatchCalls);
+        assertEquals(Arrays.asList("это->баг", "баг->рунета"), ops.recordedPersonalPatches);
+        ops.recordedPersonalPatches.clear();
+        engine.recordAcceptedWord("ru", "баг", "баг 😊 123 рунета", "это", false);
+        assertEquals(Arrays.asList("это->баг", "->рунета"), ops.recordedPersonalPatches);
+
+        // 3. clearPersonalDictionaries closes open dicts without saving dirty state, deletes
+        //    personal dict files on disk, bumps clear epoch, clears probe cache, and reopens
+        //    previously active locales so live split-screen keyboard sessions keep working.
+        File personalFile = fixture.assets.getPersonalDictFile("ru");
+        assertNotNull(personalFile);
+        writeFile(personalFile, "STALE_PERSONAL".getBytes(StandardCharsets.UTF_8));
+        assertTrue(personalFile.isFile());
+
+        int savesBeforeClear = ops.savePersonalCalls;
+        long epochBefore = engine.getPersonalDictClearEpoch();
+        assertTrue(engine.clearPersonalDictionaries());
+        assertEquals("clearPersonalDictionaries must NOT flush dirty state before deleting",
+                savesBeforeClear, ops.savePersonalCalls);
+        assertFalse("Persisted personal_ru.dict must be deleted", personalFile.exists());
+        assertTrue("Previously open locale must be reopened cleanly for split-screen sessions",
+                engine.isLocaleReadyFast("ru"));
+        assertEquals(1, ops.closedDictionaryHandles.size());
+        assertEquals(epochBefore + 1L, engine.getPersonalDictClearEpoch());
+        assertTrue("Clearing again when personal dir is already empty must still succeed",
+                engine.clearPersonalDictionaries());
+        assertEquals(epochBefore + 2L, engine.getPersonalDictClearEpoch());
+    }
+
     private TestFixture createFixture(boolean hasRu, boolean hasEn, boolean hasMultiAutocc)
             throws IOException {
         List<String> downloaded = new ArrayList<>();
@@ -2626,7 +2707,7 @@ public class YandexT9EngineSessionTest {
         YandexT9AssetManager assets = new YandexT9AssetManager(nativeDir, dataDir, catalog);
         FakeNativeOps ops = new FakeNativeOps();
         YandexT9Engine engine = new YandexT9Engine(assets, ops, new DirectExecutorService());
-        return new TestFixture(engine, ops);
+        return new TestFixture(engine, ops, assets);
     }
 
     private static void writeFile(File file, byte[] bytes) throws IOException {
@@ -2642,10 +2723,12 @@ public class YandexT9EngineSessionTest {
     private static final class TestFixture {
         final YandexT9Engine engine;
         final FakeNativeOps ops;
+        final YandexT9AssetManager assets;
 
-        TestFixture(YandexT9Engine engine, FakeNativeOps ops) {
+        TestFixture(YandexT9Engine engine, FakeNativeOps ops, YandexT9AssetManager assets) {
             this.engine = engine;
             this.ops = ops;
+            this.assets = assets;
         }
     }
 
@@ -2827,6 +2910,7 @@ public class YandexT9EngineSessionTest {
         final List<String> queriedKeys = new ArrayList<>();
         final List<RecordedQuery> recordedQueries = new ArrayList<>();
         final Map<String, byte[]> routedResponses = new LinkedHashMap<>();
+        final List<String> recordedPersonalPatches = new ArrayList<>();
         int personalPatchCalls;
         int savePersonalCalls;
         int suggestionsCalls;
@@ -2875,6 +2959,31 @@ public class YandexT9EngineSessionTest {
         @Override
         public void addPersonalNGramCount(byte[] patch) {
             personalPatchCalls++;
+            String prev = "";
+            String word = "";
+            if (patch != null && patch.length > 0) {
+                YandexProtoWire.Reader r = new YandexProtoWire.Reader(patch);
+                while (r.hasRemaining()) {
+                    int tag = r.readTag();
+                    int field = YandexProtoWire.getFieldNumber(tag);
+                    if (field == 2) {
+                        YandexProtoWire.Reader sub = r.readSubmessage();
+                        while (sub.hasRemaining()) {
+                            int sTag = sub.readTag();
+                            if (YandexProtoWire.getFieldNumber(sTag) == 1) {
+                                prev = sub.readString();
+                            } else {
+                                sub.skipField(sTag);
+                            }
+                        }
+                    } else if (field == 3) {
+                        word = r.readString();
+                    } else {
+                        r.skipField(tag);
+                    }
+                }
+            }
+            recordedPersonalPatches.add(prev + "->" + word);
         }
 
         @Override
