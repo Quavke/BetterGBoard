@@ -72,7 +72,8 @@ public final class YandexT9InputController {
     private static final int CONTEXT_LOOKBACK_CHARS = 256;
     private static final int AFTER_CURSOR_LOOKAHEAD_CHARS = 64;
     private static final int NEXT_WORD_TAIL_CHARS = 32;
-    private static final int MAX_SWIPE_POINTS = 256;
+    private static final int MAX_SWIPE_POINTS = 599;
+    private static final int MIN_SWIPE_PREVIEW_POINTS = 3;
     private static final float SWIPE_DISTANCE_KEY_WIDTH_FACTOR = 0.55f;
     private static final long SWIPE_PREVIEW_MIN_INTERVAL_MS = 45L;
     private static final long SWIPE_PREVIEW_NEW_KEY_MIN_INTERVAL_MS = 25L;
@@ -121,6 +122,15 @@ public final class YandexT9InputController {
                 List<YandexT9ProtoModels.TouchPoint> points, List<String> prevWords,
                 boolean startOfSentence, String fullContext, String packageName, boolean isSwipe,
                 int capitalizationMode, boolean autocorrectEnabled);
+
+        default YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
+                String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
+                List<String> prevWords, boolean startOfSentence, String fullContext,
+                String packageName, boolean isSwipe, boolean isFinalSwipe,
+                int capitalizationMode, boolean autocorrectEnabled) {
+            return querySuggestions(locale, typedInput, points, prevWords, startOfSentence,
+                    fullContext, packageName, isSwipe, capitalizationMode, autocorrectEnabled);
+        }
 
         default boolean isKnownDictionaryWord(String locale, String word) {
             return true;
@@ -1828,27 +1838,44 @@ public final class YandexT9InputController {
             return false;
         }
 
-        // Swipe only activates for single-finger drags when the dictionary is ready.
-        if (activePointers.size() == 1 && settings.isSwipeEnabled()
-                && engine != null && engine.isLocaleReadyFast(layout.locale)) {
+        // Buffer pre-threshold single-finger letter drags (cleared on multi-touch/cancel) so the
+        // initial swipe trajectory preserves exact (x, y) points from ACTION_DOWN onwards.
+        if (activePointers.size() == 1) {
+            boolean swipeReady = settings.isSwipeEnabled()
+                    && engine != null && engine.isLocaleReadyFast(layout.locale);
+            if (swipeReady) {
+                appendSwipePoint(x, y, elapsed, pointerId);
+            }
             GboardKeyLayoutInspector.KeyInfo currentLetter = layout.findLetterKeyAt(x, y);
             if (currentLetter != null) {
                 visitedLetterKeys.add(currentLetter);
             }
             float swipeThreshold = layout.mostCommonKeyWidth * SWIPE_DISTANCE_KEY_WIDTH_FACTOR;
             if (visitedLetterKeys.size() >= 2 && dist > swipeThreshold) {
-                synchronized (stateLock) {
-                    swiping = true;
-                    swipeGestureGen++;
-                    swipePreviewShown = false;
+                if (swipeReady) {
+                    synchronized (stateLock) {
+                        swiping = true;
+                        swipeGestureGen++;
+                        swipePreviewShown = false;
+                    }
+                    gestureConsumed = true;
+                    ui.dispatchSyntheticCancel(gestureDownTimeMs);
+                    List<YandexT9ProtoModels.TouchPoint> trailSnapshot =
+                            new ArrayList<>(swipePoints);
+                    ui.updateSwipeTrail(trailSnapshot);
+                    if (trailSnapshot.size() >= MIN_SWIPE_PREVIEW_POINTS) {
+                        enqueueSwipePreview(layout, editor, x, y, eventTimeMs, trailSnapshot);
+                    }
+                    return true;
                 }
-                gestureConsumed = true;
-                ui.dispatchSyntheticCancel(gestureDownTimeMs);
-                appendSwipePoint(x, y, elapsed, pointerId);
-                List<YandexT9ProtoModels.TouchPoint> trailSnapshot = new ArrayList<>(swipePoints);
-                ui.updateSwipeTrail(trailSnapshot);
-                enqueueSwipePreview(layout, editor, x, y, eventTimeMs, trailSnapshot);
-                return true;
+                // Cold-start / disabled-swipe fallback: hand off the drag to stock Gboard and
+                // prevent ACTION_UP from committing the starting letter as an accidental tap.
+                // Preserve untracked-prefix reconciliation (true) in case stock commits a letter.
+                finalizeComposingBeforeStockControlKey(editor, true);
+                swipePoints.clear();
+                visitedLetterKeys.clear();
+                track.delegatedToStock = true;
+                return false;
             }
         }
 
@@ -1878,9 +1905,25 @@ public final class YandexT9InputController {
             long downTime = track != null ? track.downTimeMs : gestureDownTimeMs;
             long elapsed = Math.max(0L, eventTimeMs - downTime);
             List<YandexT9ProtoModels.TouchPoint> collectedSwipe = new ArrayList<>(swipePoints);
-            collectedSwipe.add(new YandexT9ProtoModels.TouchPoint(
-                    Math.round(x), Math.round(y),
-                    (int) Math.min(Integer.MAX_VALUE, elapsed), pointerId));
+            int rx = Math.round(x);
+            int ry = Math.round(y);
+            int clampedElapsed = (int) Math.min(Integer.MAX_VALUE, elapsed);
+            if (!collectedSwipe.isEmpty()) {
+                YandexT9ProtoModels.TouchPoint prev =
+                        collectedSwipe.get(collectedSwipe.size() - 1);
+                if (clampedElapsed < prev.timestampMs) {
+                    clampedElapsed = prev.timestampMs;
+                }
+                boolean isDuplicateTail =
+                        collectedSwipe.size() >= 2 && rx == prev.x && ry == prev.y;
+                if (!isDuplicateTail && collectedSwipe.size() < MAX_SWIPE_POINTS + 1) {
+                    collectedSwipe.add(new YandexT9ProtoModels.TouchPoint(
+                            rx, ry, clampedElapsed, pointerId));
+                }
+            } else {
+                collectedSwipe.add(new YandexT9ProtoModels.TouchPoint(
+                        rx, ry, clampedElapsed, pointerId));
+            }
             boolean shiftedAtStart = swipeStartedShifted;
             if (isFinalUp) {
                 // Keep swipePreviewShown=true across ACTION_UP so any early abort in executeSwipe
@@ -2734,7 +2777,7 @@ public final class YandexT9InputController {
     private void maybeEnqueueSwipePreview(GboardKeyLayoutInspector.LayoutSnapshot layout,
             TextEditorPort editor, float x, float y, long eventTimeMs,
             List<YandexT9ProtoModels.TouchPoint> points) {
-        if (points == null || points.size() < 2) {
+        if (points == null || points.size() < MIN_SWIPE_PREVIEW_POINTS) {
             return;
         }
         long dt = eventTimeMs - lastSwipePreviewEnqueueMs;
@@ -2757,7 +2800,7 @@ public final class YandexT9InputController {
     private void enqueueSwipePreview(GboardKeyLayoutInspector.LayoutSnapshot layout,
             TextEditorPort editor, float x, float y, long eventTimeMs,
             List<YandexT9ProtoModels.TouchPoint> points) {
-        if (points == null || points.size() < 2) {
+        if (points == null || points.size() < MIN_SWIPE_PREVIEW_POINTS) {
             return;
         }
         lastSwipePreviewEnqueueMs = eventTimeMs;
@@ -3340,16 +3383,22 @@ public final class YandexT9InputController {
 
         YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                 p.locale, "", p.points, ctx.prevWords, ctx.startOfSentence,
-                ctx.fullContext, p.packageName, true, swipeCapMode, false);
+                ctx.fullContext, p.packageName, true, false, swipeCapMode, false);
 
         List<YandexT9ProtoModels.SuggestionItem> displaySuggestions =
                 result.suggestions.isEmpty()
                         ? Collections.<YandexT9ProtoModels.SuggestionItem>emptyList()
                         : applyCapModeToSuggestions(result.suggestions, swipeCapMode);
 
-        if (displaySuggestions == null || displaySuggestions.isEmpty()) {
+        if (displaySuggestions == null || displaySuggestions.isEmpty()
+                || displaySuggestions.get(0) == null
+                || displaySuggestions.get(0).text == null
+                || displaySuggestions.get(0).text.isEmpty()) {
             return;
         }
+        // Match stock Gboard and Yuri Keyboard: live mid-swipe preview shows top-1 only.
+        List<YandexT9ProtoModels.SuggestionItem> topOnly =
+                Collections.singletonList(displaySuggestions.get(0));
         synchronized (stateLock) {
             if (sessionGeneration != p.sessionGen
                     || swipeGestureGen != p.swipeGestureGen
@@ -3358,7 +3407,7 @@ public final class YandexT9InputController {
             }
             swipePreviewShown = true;
         }
-        ui.showSwipePreview(displaySuggestions);
+        ui.showSwipePreview(topOnly);
     }
 
     private void executeSwipe(final PendingSwipe s) {
@@ -3393,7 +3442,7 @@ public final class YandexT9InputController {
 
         YandexT9ProtoModels.SuggestionsResult result = safeQuerySuggestions(
                 s.locale, "", s.points, ctx.prevWords, ctx.startOfSentence,
-                ctx.fullContext, s.packageName, true, swipeCapMode, false);
+                ctx.fullContext, s.packageName, true, true, swipeCapMode, false);
 
         final List<YandexT9ProtoModels.SuggestionItem> displaySuggestions =
                 result.suggestions.isEmpty()
@@ -4144,14 +4193,43 @@ public final class YandexT9InputController {
             List<String> prevWords, boolean startOfSentence, String fullContext,
             String packageName, boolean isSwipe, int capitalizationMode,
             boolean suppressAutocorrect) {
+        return safeQuerySuggestions(locale, typedInput, points, prevWords, startOfSentence,
+                fullContext, packageName, isSwipe, isSwipe, capitalizationMode,
+                suppressAutocorrect);
+    }
+
+    private YandexT9ProtoModels.SuggestionsResult safeQuerySuggestions(
+            String locale, String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
+            List<String> prevWords, boolean startOfSentence, String fullContext,
+            String packageName, boolean isSwipe, boolean isFinalSwipe, int capitalizationMode,
+            boolean suppressAutocorrect) {
         if (engine == null) {
             return YandexT9ProtoModels.SuggestionsResult.empty();
         }
         boolean autocorrectEnabled = settings.isAutocorrectEnabled() && !suppressAutocorrect;
         YandexT9ProtoModels.SuggestionsResult res = engine.querySuggestions(
                 locale, typedInput, points, prevWords, startOfSentence,
-                fullContext, packageName, isSwipe, capitalizationMode, autocorrectEnabled);
+                fullContext, packageName, isSwipe, isFinalSwipe, capitalizationMode,
+                autocorrectEnabled);
         return res != null ? res : YandexT9ProtoModels.SuggestionsResult.empty();
+    }
+
+    void appendSwipeMoveHistory(int pointerId, float x, float y, long eventTimeMs) {
+        if (!gestureActive || !settings.isEnabled() || !settings.isSwipeEnabled()) {
+            return;
+        }
+        PointerTrack track = findPointerTrack(pointerId);
+        if (!swiping) {
+            if (gestureConsumed || activePointers.size() != 1 || track == null
+                    || track.delegatedToStock || track.committedOnRollover
+                    || track.downKey == null
+                    || track.downKey.kind != GboardKeyLayoutInspector.KeyKind.LETTER) {
+                return;
+            }
+        }
+        long downTime = track != null ? track.downTimeMs : gestureDownTimeMs;
+        long elapsed = Math.max(0L, eventTimeMs - downTime);
+        appendSwipePoint(x, y, elapsed, pointerId);
     }
 
     private void appendSwipePoint(float x, float y, long elapsedMs, int pointerId) {
@@ -4160,6 +4238,7 @@ public final class YandexT9InputController {
         }
         int rx = Math.round(x);
         int ry = Math.round(y);
+        int clampedElapsed = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, elapsedMs));
         if (!swipePoints.isEmpty()) {
             YandexT9ProtoModels.TouchPoint prev = swipePoints.get(swipePoints.size() - 1);
             int ddx = rx - prev.x;
@@ -4167,9 +4246,12 @@ public final class YandexT9InputController {
             if ((ddx * ddx) + (ddy * ddy) < 4) {
                 return;
             }
+            if (clampedElapsed < prev.timestampMs) {
+                clampedElapsed = prev.timestampMs;
+            }
         }
         swipePoints.add(new YandexT9ProtoModels.TouchPoint(
-                rx, ry, (int) Math.min(Integer.MAX_VALUE, elapsedMs), pointerId));
+                rx, ry, clampedElapsed, pointerId));
     }
 
     private void resetGestureAndTrail(boolean clearLayoutCache) {
@@ -4666,11 +4748,22 @@ public final class YandexT9InputController {
                     List<String> prevWords, boolean startOfSentence, String fullContext,
                     String packageName, boolean isSwipe,
                     int capitalizationMode, boolean autocorrectEnabled) {
+                return querySuggestions(locale, typedInput, points, prevWords, startOfSentence,
+                        fullContext, packageName, isSwipe, isSwipe, capitalizationMode,
+                        autocorrectEnabled);
+            }
+
+            @Override
+            public YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
+                    String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
+                    List<String> prevWords, boolean startOfSentence, String fullContext,
+                    String packageName, boolean isSwipe, boolean isFinalSwipe,
+                    int capitalizationMode, boolean autocorrectEnabled) {
                 if (engine == null) {
                     return YandexT9ProtoModels.SuggestionsResult.empty();
                 }
                 return engine.querySuggestions(locale, typedInput, points, prevWords,
-                        startOfSentence, fullContext, packageName, isSwipe,
+                        startOfSentence, fullContext, packageName, isSwipe, isFinalSwipe,
                         capitalizationMode, autocorrectEnabled);
             }
 
@@ -4830,6 +4923,7 @@ public final class YandexT9InputController {
         int actionMasked = event.getActionMasked();
         int actionIndex = event.getActionIndex();
         int pointerId;
+        int movePointerIdx = 0;
         float x;
         float y;
         if (actionMasked == MotionEvent.ACTION_POINTER_DOWN
@@ -4842,6 +4936,7 @@ public final class YandexT9InputController {
             if (activeIdx < 0) {
                 activeIdx = 0;
             }
+            movePointerIdx = activeIdx;
             pointerId = event.getPointerId(activeIdx);
             x = event.getX(activeIdx);
             y = event.getY(activeIdx);
@@ -4891,6 +4986,22 @@ public final class YandexT9InputController {
                 resetGestureAndTrail(true);
             }
             return false;
+        }
+        if (actionMasked == MotionEvent.ACTION_MOVE) {
+            int historySize = event.getHistorySize();
+            if (historySize > 0 && layout.isAlphabeticKeyboard()
+                    && activeEditorField != null && activeEditorField.isEligibleForT9()
+                    && settings.isCoreEngineReady()
+                    && settings.isLanguageDownloaded(layout.locale)
+                    && engine != null && engine.isLocaleReadyFast(layout.locale)) {
+                for (int h = 0; h < historySize; h++) {
+                    appendSwipeMoveHistory(
+                            pointerId,
+                            event.getHistoricalX(movePointerIdx, h),
+                            event.getHistoricalY(movePointerIdx, h),
+                            event.getHistoricalEventTime(h));
+                }
+            }
         }
         return onTouchEventInternal(layout, wrapInputConnection(ic), actionMasked, pointerId,
                 x, y, event.getDownTime(), event.getEventTime());

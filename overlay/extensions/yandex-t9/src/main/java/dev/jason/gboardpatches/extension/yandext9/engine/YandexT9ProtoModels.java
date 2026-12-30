@@ -319,6 +319,15 @@ public final class YandexT9ProtoModels {
             int capitalizationMode,
             boolean autocorrectEnabled
     ) {
+        return buildOptionsArray(isSwipe, isSwipe, capitalizationMode, autocorrectEnabled);
+    }
+
+    public static List<Integer> buildOptionsArray(
+            boolean isSwipe,
+            boolean isFinalSwipe,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
         int[] opts = new int[OPTIONS_ARRAY_SIZE];
         opts[0] = isSwipe ? 1 : 0;
         opts[1] = 1;
@@ -328,7 +337,10 @@ public final class YandexT9ProtoModels {
         opts[8] = 1;
         opts[9] = 1;
         opts[10] = 0;
-        opts[11] = isSwipe ? 1 : 0;
+        // Native libjni_ykeyboard3.so checks OptionsArray[11] as TRnntDecoder batch.isFinal.
+        // Setting it to 1 during live swipe previews permanently finalizes the prefix-cached
+        // decoder session on the partial curve; only final ACTION_UP swipe queries may set 1.
+        opts[11] = (isSwipe && isFinalSwipe) ? 1 : 0;
         opts[13] = 0;
         opts[14] = 0;
         opts[15] = 0;

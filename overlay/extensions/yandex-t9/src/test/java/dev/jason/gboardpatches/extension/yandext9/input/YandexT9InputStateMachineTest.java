@@ -3043,7 +3043,8 @@ public final class YandexT9InputStateMachineTest {
         assertNotNull(kI);
         assertNotNull(kT);
 
-        // 1. Enter swipe on ACTION_MOVE -> immediate live swipe preview queued and displayed.
+        // 1. Enter swipe on ACTION_MOVE -> pre-threshold move buffered so >=3 points trigger
+        //    immediate live swipe preview (top-1 only, isFinalSwipe=false).
         engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
                 Arrays.asList(
                         new YandexT9ProtoModels.SuggestionItem("при", 1, "main", null),
@@ -3052,12 +3053,21 @@ public final class YandexT9InputStateMachineTest {
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_DOWN,
                 0, kP.centerX(), kP.centerY(), 1000L));
+        float midX = (kP.centerX() + kR.centerX()) * 0.5f;
+        float midY = (kP.centerY() + kR.centerY()) * 0.5f;
+        assertFalse(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, midX, midY, 1020L));
         assertTrue(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_MOVE,
                 0, kR.centerX(), kR.centerY(), 1040L));
         manual.runAll();
         assertEquals(1, ui.swipePreviewCount);
+        assertEquals("Live swipe preview must emit top-1 candidate only",
+                1, ui.lastSwipePreviewSuggestions.size());
         assertEquals("при", ui.lastSwipePreviewSuggestions.get(0).text);
+        assertFalse("Live swipe preview must send isFinalSwipe=false", engine.lastQueryIsFinalSwipe);
+        assertEquals(3, engine.lastQueryPointCount);
         assertEquals(1, editor.textBeforeCursorCalls);
         assertFalse(ui.barHidden);
 
@@ -3081,7 +3091,9 @@ public final class YandexT9InputStateMachineTest {
                 0, kI.centerX(), kI.centerY(), 1070L));
         manual.runAll();
         assertEquals(2, ui.swipePreviewCount);
+        assertEquals(1, ui.lastSwipePreviewSuggestions.size());
         assertEquals("привет", ui.lastSwipePreviewSuggestions.get(0).text);
+        assertFalse(engine.lastQueryIsFinalSwipe);
         assertEquals("Second preview in same swipe must reuse cached ContextWindow (0 extra IPC)",
                 1, editor.textBeforeCursorCalls);
 
@@ -3099,6 +3111,8 @@ public final class YandexT9InputStateMachineTest {
         manual.runAll();
         assertEquals("Pending preview superseded by ACTION_UP must not fire after lift",
                 2, ui.swipePreviewCount);
+        assertTrue("Final swipe on ACTION_UP must send isFinalSwipe=true",
+                engine.lastQueryIsFinalSwipe);
         assertEquals("всем привет", editor.getFullText());
         assertEquals("привет", ui.lastVerbatimTyped);
 
@@ -3108,13 +3122,16 @@ public final class YandexT9InputStateMachineTest {
                 0, kP.centerX(), kP.centerY(), 2000L));
         assertTrue(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_MOVE,
-                0, kT.centerX(), kT.centerY(), 2050L));
+                0, kT.centerX(), kT.centerY(), 2040L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kI.centerX(), kI.centerY(), 2070L));
         manual.runAll();
         assertEquals(3, ui.swipePreviewCount);
         assertFalse(ui.barHidden);
         assertFalse(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_CANCEL,
-                0, kT.centerX(), kT.centerY(), 2080L));
+                0, kI.centerX(), kI.centerY(), 2090L));
         assertTrue("ACTION_CANCEL after live swipe preview must hide bar", ui.barHidden);
 
         // 6. Early abort in executeSwipe after ACTION_UP (e.g. locale no longer ready) must still
@@ -3124,17 +3141,315 @@ public final class YandexT9InputStateMachineTest {
                 0, kP.centerX(), kP.centerY(), 3000L));
         assertTrue(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_MOVE,
-                0, kT.centerX(), kT.centerY(), 3050L));
+                0, kT.centerX(), kT.centerY(), 3040L));
+        assertTrue(controller.onTouchEvent(
+                ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kI.centerX(), kI.centerY(), 3070L));
         manual.runAll();
         assertEquals(4, ui.swipePreviewCount);
         assertFalse(ui.barHidden);
         assertTrue(controller.onTouchEvent(
                 ruLayout, editor, YandexT9InputController.ACTION_UP,
-                0, kT.centerX(), kT.centerY(), 3080L));
+                0, kI.centerX(), kI.centerY(), 3090L));
         engine.fastReadyLocales.remove("ru");
         manual.runAll();
         assertTrue("Early abort in executeSwipe after ACTION_UP must hide orphaned swipe preview",
                 ui.barHidden);
+    }
+
+    @Test
+    public void testIncrementalSwipeSessionDecodesChtoAndRomanWithoutEarlyFreeze() {
+        // Simulates libjni_ykeyboard3.so's prefix-cached TRnntDecoder:
+        // - If any preview query sends isFinalSwipe=true, the session freezes permanently on the
+        //   early stub ("чс" / "по") and ignores all subsequent identical-prefix points.
+        // - Preview queries with isFinalSwipe=false leave the session open so final ACTION_UP
+        //   decodes "что" / "роман".
+        final class PrefixCachingSwipeEngine extends FakeEngine {
+            List<YandexT9ProtoModels.TouchPoint> cachedPoints = Collections.emptyList();
+            boolean sessionFinalized;
+            String frozenWord;
+            String targetFinalWord;
+            String earlyStubWord;
+            String altWord;
+            boolean sawPreview;
+
+            PrefixCachingSwipeEngine() {
+                super("ru");
+            }
+
+            void startGesture(String earlyStub, String targetFinal, String alt) {
+                cachedPoints = Collections.emptyList();
+                sessionFinalized = false;
+                frozenWord = null;
+                earlyStubWord = earlyStub;
+                targetFinalWord = targetFinal;
+                altWord = alt;
+                sawPreview = false;
+            }
+
+            private boolean sharesPrefix(List<YandexT9ProtoModels.TouchPoint> incoming) {
+                if (cachedPoints.isEmpty() || cachedPoints.size() > incoming.size()) {
+                    return false;
+                }
+                for (int i = 0; i < cachedPoints.size(); i++) {
+                    if (cachedPoints.get(i).x != incoming.get(i).x
+                            || cachedPoints.get(i).y != incoming.get(i).y) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
+                    String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
+                    List<String> prevWords, boolean startOfSentence, String fullContext,
+                    String packageName, boolean isSwipe, boolean isFinalSwipe,
+                    int capitalizationMode, boolean autocorrectEnabled) {
+                if (!isSwipe) {
+                    return YandexT9ProtoModels.SuggestionsResult.empty();
+                }
+                assertTrue("Prefix (x,y) must remain invariant across swipe session",
+                        cachedPoints.isEmpty() || sharesPrefix(points));
+                if (!isFinalSwipe) {
+                    sawPreview = true;
+                }
+                if (sessionFinalized) {
+                    return new YandexT9ProtoModels.SuggestionsResult(
+                            Collections.singletonList(new YandexT9ProtoModels.SuggestionItem(
+                                    frozenWord, 1, "main", null)),
+                            false, Collections.<String>emptyList(), false);
+                }
+                cachedPoints = new ArrayList<>(points);
+                String top = isFinalSwipe ? targetFinalWord : earlyStubWord;
+                if (isFinalSwipe) {
+                    sessionFinalized = true;
+                    frozenWord = top;
+                }
+                return new YandexT9ProtoModels.SuggestionsResult(
+                        Arrays.asList(
+                                new YandexT9ProtoModels.SuggestionItem(top, 1, "main", null),
+                                new YandexT9ProtoModels.SuggestionItem(altWord, 1, "main", null)),
+                        false, Collections.<String>emptyList(), false);
+            }
+        }
+
+        PrefixCachingSwipeEngine engine = new PrefixCachingSwipeEngine();
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, 500L, 12f, manual, 0L);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        // Gesture 1: "что" passing over 'с' early ("ч" -> "с" -> "т" -> "о").
+        GboardKeyLayoutInspector.KeyInfo kCh = findKeyByText(ruLayout, "ч");
+        GboardKeyLayoutInspector.KeyInfo kS = findKeyByText(ruLayout, "с");
+        GboardKeyLayoutInspector.KeyInfo kT = findKeyByText(ruLayout, "т");
+        GboardKeyLayoutInspector.KeyInfo kO = findKeyByText(ruLayout, "о");
+        engine.startGesture("чс", "что", "чт");
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kCh.centerX(), kCh.centerY(), 100L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kS.centerX(), kS.centerY(), 140L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kT.centerX(), kT.centerY(), 180L);
+        manual.runAll();
+        assertTrue(engine.sawPreview);
+        assertEquals(1, ui.lastSwipePreviewSuggestions.size());
+        assertEquals("чс", ui.lastSwipePreviewSuggestions.get(0).text);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX(), kO.centerY(), 260L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kO.centerX(), kO.centerY(), 300L);
+        manual.runAll();
+        assertEquals("что", editor.getFullText());
+
+        // Gesture 2: "роман" starting with "р -> о" ("по" early stub -> "роман" on lift).
+        GboardKeyLayoutInspector.KeyInfo kR = findKeyByText(ruLayout, "р");
+        GboardKeyLayoutInspector.KeyInfo kM = findKeyByText(ruLayout, "м");
+        GboardKeyLayoutInspector.KeyInfo kA = findKeyByText(ruLayout, "а");
+        GboardKeyLayoutInspector.KeyInfo kN = findKeyByText(ruLayout, "н");
+        engine.startGesture("по", "роман", "рил");
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kR.centerX(), kR.centerY(), 1000L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX(), kO.centerY(), 1050L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kM.centerX(), kM.centerY(), 1120L);
+        manual.runAll();
+        assertTrue(engine.sawPreview);
+        assertEquals(1, ui.lastSwipePreviewSuggestions.size());
+        assertEquals("по", ui.lastSwipePreviewSuggestions.get(0).text);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kA.centerX(), kA.centerY(), 1200L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kN.centerX(), kN.centerY(), 1300L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kN.centerX(), kN.centerY(), 1350L);
+        manual.runAll();
+        assertEquals("что роман", editor.getFullText());
+    }
+
+    @Test
+    public void testColdStartDragPastSwipeThresholdDelegatesToStockAndDoesNotTap() {
+        FakeEngine engine = new FakeEngine("ru");
+        engine.fastReadyLocales.clear();
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, 500L, 12f, manual, 0L);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo kCh = findKeyByText(ruLayout, "ч");
+        GboardKeyLayoutInspector.KeyInfo kO = findKeyByText(ruLayout, "о");
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kCh.centerX(), kCh.centerY(), 100L));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX(), kO.centerY(), 150L));
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kO.centerX(), kO.centerY(), 200L));
+        assertEquals("Cold-start stock swipe must not register starting letter tap",
+                "", controller.getComposingWord());
+    }
+
+    @Test
+    public void testAppendSwipeMoveHistoryPreservesMonotonicPrefixAndIgnoresDelegatedOrMultiTouch() {
+        FakeEngine engine = new FakeEngine("ru");
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(
+                        new YandexT9ProtoModels.SuggestionItem("что", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, 500L, 12f, manual, 0L);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo kCh = findKeyByText(ruLayout, "ч");
+        GboardKeyLayoutInspector.KeyInfo kS = findKeyByText(ruLayout, "с");
+        GboardKeyLayoutInspector.KeyInfo kO = findKeyByText(ruLayout, "о");
+
+        // 1. Pre-threshold historical samples are buffered ahead of threshold-crossing ACTION_MOVE
+        //    with monotonic timestamps.
+        float midX = (kCh.centerX() + kS.centerX()) * 0.5f;
+        float midY = (kCh.centerY() + kS.centerY()) * 0.5f;
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kCh.centerX(), kCh.centerY(), 1000L);
+        controller.appendSwipeMoveHistory(0, midX, midY, 1015L);
+        // Out-of-order historical timestamp must clamp to previous timestamp (15ms).
+        controller.appendSwipeMoveHistory(0, kS.centerX(), kS.centerY(), 1010L);
+        assertTrue(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX(), kO.centerY(), 1040L));
+        manual.runAll();
+        assertEquals(4, engine.lastQueryPointCount);
+        assertEquals(Math.round(kCh.centerX()), engine.lastQueryPoints.get(0).x);
+        assertEquals(0, engine.lastQueryPoints.get(0).timestampMs);
+        assertEquals(Math.round(midX), engine.lastQueryPoints.get(1).x);
+        assertEquals(15, engine.lastQueryPoints.get(1).timestampMs);
+        assertEquals(Math.round(kS.centerX()), engine.lastQueryPoints.get(2).x);
+        assertEquals(15, engine.lastQueryPoints.get(2).timestampMs);
+        assertEquals(Math.round(kO.centerX()), engine.lastQueryPoints.get(3).x);
+        assertEquals(40, engine.lastQueryPoints.get(3).timestampMs);
+
+        // 2. Multi-touch cancels buffering; historical moves during 2-finger gesture are ignored.
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_CANCEL,
+                0, kO.centerX(), kO.centerY(), 1050L);
+        int swipePreviewsBeforeMulti = ui.swipePreviewCount;
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kCh.centerX(), kCh.centerY(), 2000L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_POINTER_DOWN,
+                1, kO.centerX(), kO.centerY(), 2010L);
+        controller.appendSwipeMoveHistory(0, midX, midY, 2020L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kS.centerX(), kS.centerY(), 2030L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_POINTER_UP,
+                1, kO.centerX(), kO.centerY(), 2040L);
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kS.centerX(), kS.centerY(), 2050L);
+        manual.runAll();
+        assertEquals("Multi-touch gesture must not trigger swipe preview",
+                swipePreviewsBeforeMulti, ui.swipePreviewCount);
+        assertFalse("Multi-touch gesture must not trigger swipe query", engine.lastQueryWasSwipe);
+
+        // 3. Delegated cold-start drag ignores subsequent appendSwipeMoveHistory calls.
+        int queryCountBeforeDelegated = engine.queryCount;
+        engine.fastReadyLocales.clear();
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kCh.centerX(), kCh.centerY(), 3000L);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX(), kO.centerY(), 3020L));
+        engine.fastReadyLocales.add("ru");
+        controller.appendSwipeMoveHistory(0, kS.centerX(), kS.centerY(), 3030L);
+        assertFalse(controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                0, kO.centerX() + 20f, kO.centerY(), 3040L));
+        manual.runAll();
+        assertEquals("Delegated gesture must ignore subsequent swipe history",
+                queryCountBeforeDelegated, engine.queryCount);
+        assertEquals(swipePreviewsBeforeMulti, ui.swipePreviewCount);
+    }
+
+    @Test
+    public void testLongSwipePreservesPrefixAndCapsAtMaxPointerPoints() {
+        FakeEngine engine = new FakeEngine("ru");
+        engine.nextQueryResult = new YandexT9ProtoModels.SuggestionsResult(
+                Collections.singletonList(new YandexT9ProtoModels.SuggestionItem("привет", 1, "main", null)),
+                false, Collections.<String>emptyList(), false);
+        FakeNeurocorrect neuro = new FakeNeurocorrect();
+        FakeSettings settings = new FakeSettings();
+        FakeUi ui = new FakeUi();
+        FakeTextEditor editor = new FakeTextEditor();
+        ManualQueuedExecutor manual = new ManualQueuedExecutor();
+        GboardKeyLayoutInspector.LayoutSnapshot ruLayout = buildRussianLayout();
+        YandexT9InputController controller = new YandexT9InputController(
+                engine, neuro, settings, ui, 500L, 12f, manual, 0L);
+        controller.onInputViewStarted(
+                new YandexT9InputController.EditorFieldInfo(
+                        YandexT9InputController.TYPE_CLASS_TEXT, "org.telegram.messenger"),
+                false);
+
+        GboardKeyLayoutInspector.KeyInfo kP = findKeyByText(ruLayout, "п");
+        GboardKeyLayoutInspector.KeyInfo kO = findKeyByText(ruLayout, "о");
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_DOWN,
+                0, kP.centerX(), kP.centerY(), 1000L);
+        float x = kP.centerX();
+        float y = kP.centerY();
+        for (int i = 1; i <= 620; i++) {
+            x += (i % 2 == 0 ? 5f : -5f);
+            float moveX = i == 1 ? kO.centerX() : x;
+            controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_MOVE,
+                    0, moveX, y + (i % 3) * 3f, 1000L + i * 2L);
+        }
+        controller.onTouchEvent(ruLayout, editor, YandexT9InputController.ACTION_UP,
+                0, kO.centerX(), kO.centerY(), 1000L + 610L);
+        manual.runAll();
+
+        assertEquals(600, engine.lastQueryPointCount);
+        for (int i = 1; i < engine.lastQueryPoints.size(); i++) {
+            assertTrue("Timestamps must be monotonic non-decreasing",
+                    engine.lastQueryPoints.get(i).timestampMs
+                            >= engine.lastQueryPoints.get(i - 1).timestampMs);
+        }
     }
 
     @Test
@@ -3809,7 +4124,7 @@ public final class YandexT9InputStateMachineTest {
         }
     }
 
-    private static final class FakeEngine implements YandexT9InputController.EnginePort {
+    private static class FakeEngine implements YandexT9InputController.EnginePort {
         private final Set<String> loadedLocales = new HashSet<>();
         final Set<String> fastReadyLocales = new HashSet<>();
         volatile YandexT9ProtoModels.SuggestionsResult nextQueryResult =
@@ -3820,6 +4135,7 @@ public final class YandexT9InputStateMachineTest {
         int layoutUpdateCount;
         int queryCount;
         boolean lastQueryWasSwipe;
+        boolean lastQueryIsFinalSwipe;
         int lastQueryPointCount;
         List<YandexT9ProtoModels.TouchPoint> lastQueryPoints = Collections.emptyList();
         int lastCapMode;
@@ -3873,6 +4189,17 @@ public final class YandexT9InputStateMachineTest {
                 List<String> prevWords, boolean startOfSentence, String fullContext,
                 String packageName, boolean isSwipe,
                 int capitalizationMode, boolean autocorrectEnabled) {
+            return querySuggestions(locale, typedInput, points, prevWords, startOfSentence,
+                    fullContext, packageName, isSwipe, isSwipe, capitalizationMode,
+                    autocorrectEnabled);
+        }
+
+        @Override
+        public YandexT9ProtoModels.SuggestionsResult querySuggestions(String locale,
+                String typedInput, List<YandexT9ProtoModels.TouchPoint> points,
+                List<String> prevWords, boolean startOfSentence, String fullContext,
+                String packageName, boolean isSwipe, boolean isFinalSwipe,
+                int capitalizationMode, boolean autocorrectEnabled) {
             CountDownLatch entered = queryEnteredLatch;
             CountDownLatch block = queryBlockLatch;
             CountDownLatch completed = queryCompletedLatch;
@@ -3890,6 +4217,7 @@ public final class YandexT9InputStateMachineTest {
                 queryCount++;
                 queriedInputs.add(typedInput != null ? typedInput : "");
                 lastQueryWasSwipe = isSwipe;
+                lastQueryIsFinalSwipe = isFinalSwipe;
                 lastQueryPointCount = points != null ? points.size() : 0;
                 lastQueryPoints = points != null
                         ? new ArrayList<>(points)

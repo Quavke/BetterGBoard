@@ -334,4 +334,18 @@ public final class GboardNativeCandidateBridgeTest {
         assertFalse(GboardNativeCandidateBridge.isEligibleForMiddleSuppression(
                 54, 846, 54, 846, 900));
     }
+
+    @Test
+    public void testChildStateFlagsDetectLaidOutTransitionForSiblingCards() {
+        int hiddenUnlaidOut = GboardNativeCandidateBridge.computeChildStateFlags(false, 0, 0);
+        int visibleUnlaidOut = GboardNativeCandidateBridge.computeChildStateFlags(true, 0, 0);
+        int visibleZeroHeight = GboardNativeCandidateBridge.computeChildStateFlags(true, 280, 0);
+        int visibleLaidOut = GboardNativeCandidateBridge.computeChildStateFlags(true, 280, 96);
+
+        assertEquals(0, hiddenUnlaidOut);
+        assertEquals(1, visibleUnlaidOut);
+        assertEquals(1, visibleZeroHeight);
+        assertEquals(3, visibleLaidOut);
+        assertTrue(visibleUnlaidOut != visibleLaidOut);
+    }
 }

@@ -201,6 +201,8 @@ public class YandexT9EngineSessionTest {
 
         int pointCount = 0;
         String sentInput = "";
+        boolean isUrgent = false;
+        List<Integer> swipeOptions = new ArrayList<>();
         YandexProtoWire.Reader r = new YandexProtoWire.Reader(fakeOps.lastSuggestionsRequest);
         while (r.hasRemaining()) {
             int tag = r.readTag();
@@ -210,12 +212,43 @@ public class YandexT9EngineSessionTest {
                 pointCount++;
             } else if (field == 5) {
                 sentInput = r.readString();
+            } else if (field == 7) {
+                r.readPackedInt32(swipeOptions);
+            } else if (field == 10) {
+                isUrgent = r.readBool();
             } else {
                 r.skipField(tag);
             }
         }
         assertEquals(600, pointCount);
         assertEquals("", sentInput);
+        assertFalse("Final swipe query must set isUrgent=false", isUrgent);
+        assertEquals(1, swipeOptions.get(0).intValue());
+        assertEquals(1, swipeOptions.get(11).intValue());
+
+        // Incremental swipe preview must send opts[0]=1, opts[11]=0, isUrgent=false.
+        engine.querySuggestions(
+                "ru", "", hugeSwipe.subList(0, 10), Collections.<String>emptyList(),
+                true, "", "com.example.chat", true, false,
+                YandexT9ProtoModels.CAP_MODE_LOWER, false
+        );
+        boolean previewUrgent = false;
+        List<Integer> previewOptions = new ArrayList<>();
+        YandexProtoWire.Reader pr = new YandexProtoWire.Reader(fakeOps.lastSuggestionsRequest);
+        while (pr.hasRemaining()) {
+            int tag = pr.readTag();
+            int field = YandexProtoWire.getFieldNumber(tag);
+            if (field == 7) {
+                pr.readPackedInt32(previewOptions);
+            } else if (field == 10) {
+                previewUrgent = pr.readBool();
+            } else {
+                pr.skipField(tag);
+            }
+        }
+        assertFalse("Swipe preview query must set isUrgent=false", previewUrgent);
+        assertEquals(1, previewOptions.get(0).intValue());
+        assertEquals(0, previewOptions.get(11).intValue());
 
         // Native crash must be caught cleanly and return empty result
         fakeOps.throwOnSuggestions = true;

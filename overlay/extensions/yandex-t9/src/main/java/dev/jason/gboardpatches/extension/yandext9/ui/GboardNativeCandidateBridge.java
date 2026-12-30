@@ -2037,13 +2037,26 @@ public final class GboardNativeCandidateBridge {
         return false;
     }
 
+    static int computeChildStateFlags(boolean visible, int width, int height) {
+        int flags = visible ? 1 : 0;
+        if (width > 0 && height > 0) {
+            flags |= 2;
+        }
+        return flags;
+    }
+
     private static int computeVisibleChildSignature(ViewGroup group) {
         int count = group.getChildCount();
         int hash = count;
         for (int i = 0; i < count; i++) {
             View child = group.getChildAt(i);
-            int vis = child != null && child.getVisibility() == View.VISIBLE ? 1 : 0;
-            hash = 31 * hash + (System.identityHashCode(child) ^ vis);
+            int stateFlags = child == null
+                    ? 0
+                    : computeChildStateFlags(
+                            child.getVisibility() == View.VISIBLE,
+                            child.getWidth(),
+                            child.getHeight());
+            hash = 31 * hash + (System.identityHashCode(child) ^ stateFlags);
         }
         return hash;
     }

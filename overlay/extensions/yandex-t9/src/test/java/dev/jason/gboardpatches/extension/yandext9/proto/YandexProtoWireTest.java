@@ -318,6 +318,22 @@ public class YandexProtoWireTest {
         assertEquals(1, swipeOpts.get(9).intValue());
         assertEquals(1, swipeOpts.get(11).intValue());
 
+        // Incremental swipe preview MUST set opts[0]=1, opts[11]=0 so native TRnntDecoder
+        // does not permanently finalize the session on a partial curve.
+        List<Integer> previewOpts = YandexT9ProtoModels.buildOptionsArray(true, false, 1, false);
+        assertEquals(1, previewOpts.get(0).intValue());
+        assertEquals(0, previewOpts.get(11).intValue());
+
+        // Final swipe on ACTION_UP sets opts[0]=1, opts[11]=1.
+        List<Integer> finalSwipeOpts = YandexT9ProtoModels.buildOptionsArray(true, true, 1, false);
+        assertEquals(1, finalSwipeOpts.get(0).intValue());
+        assertEquals(1, finalSwipeOpts.get(11).intValue());
+
+        // Non-swipe ignores isFinalSwipe=true and keeps opts[11]=0.
+        List<Integer> tapFinalIgnored = YandexT9ProtoModels.buildOptionsArray(false, true, 0, true);
+        assertEquals(0, tapFinalIgnored.get(0).intValue());
+        assertEquals(0, tapFinalIgnored.get(11).intValue());
+
         // Negative capMode clamps to 0
         List<Integer> clampedNeg = YandexT9ProtoModels.buildOptionsArray(false, -5, true);
         assertEquals(0, clampedNeg.get(4).intValue());

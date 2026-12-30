@@ -706,6 +706,34 @@ public final class YandexT9Engine {
             int capitalizationMode,
             boolean autocorrectEnabled
     ) {
+        return querySuggestions(
+                locale,
+                typedInput,
+                points,
+                prevWords,
+                startOfSentence,
+                fullContext,
+                packageName,
+                isSwipe,
+                isSwipe,
+                capitalizationMode,
+                autocorrectEnabled
+        );
+    }
+
+    public YandexT9ProtoModels.SuggestionsResult querySuggestions(
+            String locale,
+            String typedInput,
+            List<YandexT9ProtoModels.TouchPoint> points,
+            List<String> prevWords,
+            boolean startOfSentence,
+            String fullContext,
+            String packageName,
+            boolean isSwipe,
+            boolean isFinalSwipe,
+            int capitalizationMode,
+            boolean autocorrectEnabled
+    ) {
         try {
             String lang = normalizeLocale(locale);
             if (lang == null || !ensureLoadedForLocale(lang)) {
@@ -726,6 +754,7 @@ public final class YandexT9Engine {
                         fullContext,
                         packageName,
                         isSwipe,
+                        isFinalSwipe,
                         capitalizationMode,
                         autocorrectEnabled
                 );
@@ -788,6 +817,7 @@ public final class YandexT9Engine {
             String fullContext,
             String packageName,
             boolean isSwipe,
+            boolean isFinalSwipe,
             int capitalizationMode,
             boolean autocorrectEnabled
     ) {
@@ -818,6 +848,7 @@ public final class YandexT9Engine {
                 buildPrevWordsInfo(prevWords, startOfSentence);
         List<Integer> optionsArray = YandexT9ProtoModels.buildOptionsArray(
                 isSwipe,
+                isFinalSwipe,
                 capitalizationMode,
                 autocorrectEnabled
         );
@@ -833,7 +864,8 @@ public final class YandexT9Engine {
                 prevWordsInfo,
                 optionsArray,
                 packageName,
-                fullContext
+                fullContext,
+                !isSwipe
         );
 
         YandexT9ProtoModels.SuggestionsResult finalResult = primaryResult;
@@ -892,7 +924,8 @@ public final class YandexT9Engine {
             List<YandexT9ProtoModels.WordInfo> prevWordsInfo,
             List<Integer> optionsArray,
             String packageName,
-            String fullContext
+            String fullContext,
+            boolean isUrgent
     ) {
         YandexT9ProtoModels.GetSuggestionsRequest request =
                 new YandexT9ProtoModels.GetSuggestionsRequest();
@@ -909,7 +942,7 @@ public final class YandexT9Engine {
         request.prevWordsInfo = prevWordsInfo;
         request.optionsArray = optionsArray;
         request.packageName = packageName != null ? packageName : "";
-        request.isUrgent = true;
+        request.isUrgent = isUrgent;
         request.fullContext = fullContext != null ? fullContext : "";
 
         byte[] reqBytes = YandexT9ProtoModels.encodeGetSuggestionsRequest(request);
@@ -1023,7 +1056,8 @@ public final class YandexT9Engine {
                 prevWordsInfo,
                 optionsArray,
                 packageName,
-                fullContext
+                fullContext,
+                true
         );
         if (companionResult.suggestions.isEmpty()) {
             return null;
@@ -1241,7 +1275,8 @@ public final class YandexT9Engine {
                 prevWordsInfo,
                 probeOptions,
                 packageName,
-                fullContext
+                fullContext,
+                true
         );
         boolean confirmed = containsExactWord(probeResult.suggestions, remappedLower);
         duplicateCharProbeCache.put(cacheKey, Boolean.valueOf(confirmed));
@@ -2466,7 +2501,8 @@ public final class YandexT9Engine {
                             YandexT9ProtoModels.buildOptionsArray(
                                     false, YandexT9ProtoModels.CAP_MODE_LOWER, false),
                             "",
-                            ""
+                            "",
+                            true
                     );
                     boolean confirmed = containsConfirmedShortWord(res.suggestions, lower);
                     duplicateCharProbeCache.put(cacheKey, Boolean.valueOf(confirmed));
@@ -3064,6 +3100,7 @@ public final class YandexT9Engine {
                         true,
                         "",
                         "selftest",
+                        isSwipe,
                         isSwipe,
                         YandexT9ProtoModels.CAP_MODE_LOWER,
                         true
